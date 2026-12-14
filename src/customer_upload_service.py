@@ -22,7 +22,9 @@ from batch_quote_service import BatchQuoteService, BATCH_ID, BUSY, RUN_ID, LINE_
 from batch_quote_costing import aggregate_display_groups
 from prep_record import atomic_write, stamp, digest
 from workbench_store import WorkbenchError
-from customer_upload_quota import CustomerUploadQuota, validate_step, RETRY_LIMIT, VERSION as QUOTA_VERSION, unavailable
+from customer_upload_quota import (CustomerUploadQuota, validate_step, RETRY_LIMIT,
+                                   MAX_BYTES as MAX_CUSTOMER_STEP_BYTES,
+                                   LIMIT as QUOTA_LIMIT, VERSION as QUOTA_VERSION, unavailable)
 from customer_weight_view import weight_summary
 
 API_PREFIX = CUSTOMER_API = '/workbench/customer/api'
@@ -51,13 +53,262 @@ class CustomerBatchQuoteService(BatchQuoteService):
     """Full operator service, reachable only in its authenticated namespace."""
     API_PREFIX = ADMIN_API
 
+    # Bounded fresh-receipt map for native worker results, keyed by
+    # (document_id, cad_job_id).  Populated by the observer (manufacturing
+    # thread); consumed and cleared by _native (batch thread) using the actual
+    # job key after the manufacturing slot is released.  Lock-protected.
+    # Maximum size prevents unbounded growth if consume never fires.
+    _FRESH_MAP_MAX = 32
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._fresh_receipt_map = {}   # {(doc_id, job_id): WorkerResult}
+        self._fresh_receipt_lock = threading.Lock()
+        # The batch thread identifies the job it started; the manufacturing
+        # thread deposits its result in the keyed map above.
+        self._native_tl = threading.local()
+        # Optional callable(owner, batch_id, binding_dict) -> None.
+        # Called at the end of _execute with the authoritative final state.
+        # Isolated in its own try/except; never affects quotation outcome.
+        self.trial_completion_callback = None
+
+    def _enqueue_engineering(self, batch_id, result):
+        # Customer STEP trials run deterministic native CAD only; never auto-enqueue AI.
+        return
+
+    def put_fresh_receipt(self, document_id, cad_job_id, worker_result):
+        """Store a fresh WorkerResult keyed by (document_id, cad_job_id).
+
+        Called from the observer (manufacturing thread).  Thread-safe.
+        Bounded: evicts oldest entry if the map is full.
+        """
+        key = (document_id, cad_job_id)
+        with self._fresh_receipt_lock:
+            if len(self._fresh_receipt_map) >= self._FRESH_MAP_MAX:
+                # Evict the first (oldest) key to prevent unbounded growth.
+                try:
+                    self._fresh_receipt_map.pop(next(iter(self._fresh_receipt_map)))
+                except StopIteration:
+                    pass
+            self._fresh_receipt_map[key] = worker_result
+
+    def pop_fresh_receipt(self, document_id, cad_job_id):
+        """Consume and return the WorkerResult for (document_id, cad_job_id).
+
+        Returns None if no matching entry exists.  Clears the entry after use.
+        """
+        key = (document_id, cad_job_id)
+        with self._fresh_receipt_lock:
+            return self._fresh_receipt_map.pop(key, None)
+
+    def _native(self, row, content):
+        """Associate only a newly started CAD job, including failed jobs.
+
+        Document creation is idempotent.  Capture state before the parent can
+        start work; ready/active reuse must never consume an old receipt.
+        Attribution failures are telemetry-only and cannot affect CAD work.
+        """
+        self._native_tl.native_key = None
+        self._native_tl.native_execution_count = None
+        self._native_tl.cad_document_id = None
+        self._native_tl.cad_job_id = None
+        self._native_tl.source_sha256 = None
+        before_doc_id = None
+        before_job_id = None
+        before_status = None
+        try:
+            if self.processor is None:
+                document = self.cad.create(row['name'], content)
+                source_sha = hashlib.sha256(content).hexdigest()
+                if (document.get('sha256') == source_sha
+                        and row.get('sha256') == source_sha):
+                    before_doc_id = document['id']
+                    before = self.manufacturing.get(before_doc_id)
+                    before_job_id = before.get('job_id')
+                    before_status = before['status']
+                    self._native_tl.cad_document_id = before_doc_id
+                    self._native_tl.source_sha256 = source_sha
+        except Exception:
+            pass
+
+        try:
+            return super()._native(row, content)
+        finally:
+            # This also runs when the parent reports a resource-limited job's
+            # failure, after its observer has already supplied the receipt.
+            try:
+                if before_doc_id is not None and before_status is not None:
+                    after = self.manufacturing.get(before_doc_id)
+                    cad_job_id = after.get('job_id')
+                    if before_status in {'ready', 'queued', 'running'}:
+                        self._native_tl.native_execution_count = 0
+                    elif isinstance(cad_job_id, str) and cad_job_id != before_job_id:
+                        self._native_tl.native_key = (before_doc_id, cad_job_id)
+                        self._native_tl.cad_job_id = cad_job_id
+                    elif cad_job_id == before_job_id:
+                        self._native_tl.native_execution_count = 0
+            except Exception:
+                pass
+
+    def _execute(self, batch_id):
+        """Wall-time wrapper; writes usage receipt and fires completion callback.
+
+        Both the usage write and the completion callback are in isolated
+        try/except blocks in the finally clause.  Neither can turn a successful
+        quotation into a failure, and neither blocks the other.
+        """
+        import time as _time
+        import uuid as _uuid
+
+        # Clear thread-local native context for this execution.
+        self._native_tl.native_key = None
+        self._native_tl.native_execution_count = 0
+        self._native_tl.cad_document_id = None
+        self._native_tl.cad_job_id = None
+        self._native_tl.source_sha256 = None
+
+        # Read owner and run_id before execution (while state is accessible).
+        attempt_id = 'U' + _uuid.uuid4().hex
+        owner = None
+        run_id = None
+        try:
+            with self._lock(batch_id):
+                _initial = self._read(batch_id)
+                owner = _initial.get('_customer_owner')
+                _job = _initial.get('_job')
+                if isinstance(_job, dict):
+                    run_id = _job.get('run_id')
+        except Exception:
+            pass  # Will not block execution; usage/callback simply won't fire.
+
+        _wall_started = _time.monotonic()
+        _outcome = 'unknown'
+        _parent_raised = False
+
+        try:
+            super()._execute(batch_id)
+            # Read final status and pick up run_id from saved result.
+            try:
+                with self._lock(batch_id):
+                    _final = self._read(batch_id)
+                    _status = _final.get('status', 'unknown')
+                    if _status not in {'completed', 'completed_with_issues', 'failed', 'interrupted'}:
+                        _status = 'unknown'
+                    _outcome = _status
+                    if run_id is None:
+                        _result = _final.get('result')
+                        if isinstance(_result, dict):
+                            run_id = _result.get('run_id')
+            except Exception:
+                _outcome = 'unknown'
+        except Exception as exc:
+            from batch_quote_service import _Interrupted
+            _parent_raised = True
+            _outcome = 'interrupted' if isinstance(exc, _Interrupted) else 'failed'
+            raise
+        finally:
+            _wall_elapsed = _time.monotonic() - _wall_started
+
+            # --- Usage receipt (telemetry-only; isolated) ---
+            _usage_store = getattr(self, 'trial_usage', None)
+            if (_usage_store is not None
+                    and isinstance(owner, str)
+                    and isinstance(batch_id, str)
+                    and isinstance(run_id, str)):
+                try:
+                    # Retrieve the WorkerResult for the precise job started in
+                    # this execution.  Uses thread-local native_key set by our
+                    # _native override; avoids any cross-case contamination.
+                    _native_key = getattr(self._native_tl, 'native_key', None)
+                    _worker_result = None
+                    if isinstance(_native_key, tuple) and len(_native_key) == 2:
+                        _worker_result = self.pop_fresh_receipt(*_native_key)
+                    _native_elapsed = None
+                    _peak_rss = None
+                    _limit_reason = None
+                    _exec_count = getattr(self._native_tl, 'native_execution_count', 0)
+                    if _worker_result is not None:
+                        _exec_count = 1
+                        _native_elapsed = getattr(_worker_result, 'elapsed_seconds', None)
+                        _peak_rss = getattr(_worker_result, 'observed_peak_rss_bytes', None)
+                        _limit_reason = getattr(_worker_result, 'limit_reason', None)
+                    _usage_store.record(
+                        attempt_id=attempt_id,
+                        owner=owner,
+                        batch_id=batch_id,
+                        run_id=run_id,
+                        wall_elapsed_seconds=_wall_elapsed,
+                        outcome=_outcome,
+                        observed_peak_rss_bytes=_peak_rss,
+                        native_elapsed_seconds=_native_elapsed,
+                        limit_reason=_limit_reason,
+                        model_requests=0,
+                        model_requests_scope='this_processing_run_native_only',
+                        native_execution_count=_exec_count,
+                        cad_document_id=getattr(self._native_tl, 'cad_document_id', None),
+                        cad_job_id=getattr(self._native_tl, 'cad_job_id', None),
+                        source_sha256=getattr(self._native_tl, 'source_sha256', None),
+                    )
+                except Exception:
+                    # Usage write failure is telemetry-only; never propagates.
+                    pass
+
+            # --- Trial completion callback (isolated from usage write) ---
+            _completion_cb = getattr(self, 'trial_completion_callback', None)
+            if _completion_cb is not None and isinstance(owner, str) and isinstance(batch_id, str):
+                try:
+                    # Read the authoritative final binding from stored state.
+                    _cb_binding = None
+                    with self._lock(batch_id):
+                        _cb_state = self._read(batch_id)
+                        # The outer worker writes failed/queued only after
+                        # this wrapper exits; running is still intermediate.
+                        _cb_status = (_outcome if _parent_raised
+                                      else _cb_state.get('status'))
+                        _cb_name = _cb_state.get('name')
+                        if (_cb_status in {'completed', 'completed_with_issues', 'failed', 'interrupted'}
+                                and isinstance(_cb_name, str)):
+                            _cb_binding = {
+                                'batch_id': batch_id,
+                                'name': _cb_name,
+                                'status': _cb_status,
+                            }
+                            if isinstance(run_id, str):
+                                _cb_binding['run_id'] = run_id
+                            _cb_result = _cb_state.get('result')
+                            if (isinstance(_cb_result, dict)
+                                    and _cb_result.get('run_id') == run_id):
+                                _cb_run_id = _cb_result.get('run_id')
+                                if isinstance(_cb_run_id, str):
+                                    _cb_binding['run_id'] = _cb_run_id
+                                    # Prefer totals (quoted + unpriced) to match
+                                    # _trial_order's authoritative line count.
+                                    # Fall back to len(lines) for older result shapes.
+                                    _cb_totals = _cb_result.get('totals', {})
+                                    _cb_known = _cb_totals.get('quoted_lines') if isinstance(_cb_totals, dict) else None
+                                    _cb_unknown = _cb_totals.get('unpriced_lines') if isinstance(_cb_totals, dict) else None
+                                    if type(_cb_known) is int and type(_cb_unknown) is int:
+                                        _cb_binding['part_count'] = _cb_known + _cb_unknown
+                                    else:
+                                        _cb_lines = _cb_result.get('lines', [])
+                                        if isinstance(_cb_lines, list):
+                                            _cb_binding['part_count'] = len(_cb_lines)
+                    if _cb_binding is not None:
+                        _completion_cb(owner, batch_id, _cb_binding)
+                except Exception:
+                    # Completion callback failure is telemetry-only.
+                    pass
+            # Worker threads are reused across owners and attempts.
+            self._native_tl.__dict__.clear()
+
 
 class CustomerUploadService:
-    def __init__(self, root, batches):
+    def __init__(self, root, batches, *, trial_access=None):
         self.root = Path(root)
         demand(not self.root.is_symlink(), '客户会话存储不可用。')
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.batches = batches
+        self.trial_access = trial_access
         self._mutex = threading.RLock()
 
     @contextmanager
@@ -219,6 +470,56 @@ class CustomerUploadService:
         # Atomic read only: even the portal flock file is not created by GET.
         return CustomerUploadQuota(self.root).status()
 
+    def precheck_upload(self, owner, raw_event_id=None):
+        """Reject unapproved uploads before reading the HTTP body or quota ledger."""
+        self._identity(owner)
+        if self.trial_access is None:
+            return
+        claim_event = None
+        if isinstance(raw_event_id, str):
+            try:
+                claim_event = self._event(owner, raw_event_id)
+            except WorkbenchError:
+                claim_event = None
+        if claim_event is not None:
+            batch_id = 'BATCH-' + hashlib.sha256(claim_event.encode()).hexdigest()[:32]
+            if self.batches._folder(batch_id).exists():
+                with self.batches._lock(batch_id):
+                    saved = self.batches._read(batch_id)
+                    if saved.get('_customer_owner') == owner:
+                        return
+        self.trial_access.precheck_upload(owner, claim_event=claim_event)
+
+    @staticmethod
+    def _order_identity(state):
+        name = state.get('name')
+        source_sha = state.get('source_sha256')
+        if not isinstance(source_sha, str) and state.get('files'):
+            source_sha = state['files'][0].get('sha256')
+        signature = state.get('_create_signature')
+        if not isinstance(signature, str) and isinstance(name, str) and isinstance(source_sha, str):
+            signature = digest([name, source_sha])
+        return name, source_sha, signature
+
+    def _verify_trial_order(self, owner, state, *, allow_bind_approved=False):
+        if self.trial_access is None:
+            return None
+        name, source_sha, signature = self._order_identity(state)
+        saved_access = state.get('_customer_trial_access')
+        claim_event = saved_access.get('event') if isinstance(saved_access, dict) else None
+        if claim_event is None and isinstance(state.get('_customer_upload_quota'), dict):
+            claim_event = state['_customer_upload_quota'].get('event')
+        receipt = self.trial_access.verify_or_bind_order(
+            owner, state['id'], name, source_sha, signature,
+            allow_bind_approved=allow_bind_approved and saved_access is None,
+            claim_event=claim_event,
+        )
+        if isinstance(saved_access, dict):
+            demand(saved_access.get('access_id') == receipt['id']
+                   and saved_access.get('signature') == signature,
+                   '订单试用资格记录不一致。', 'trial_approval_required', 403)
+        return receipt
+
     def upload(self, owner, name, content, event_id):
         self._identity(owner)
         event = self._event(owner, event_id)
@@ -241,11 +542,41 @@ class CustomerUploadService:
                     if reservation is None:
                         if saved.get('_customer_upload_quota') is not None:
                             raise unavailable()
-                        if saved.get('_customer_owner') is None:
-                            saved['_customer_owner'] = owner
-                            saved['_customer_policy'] = 'customer-process-demo-v1'
-                            self.batches._save(saved)
-                        return self._project(saved)
+                        if self.trial_access is None:
+                            if saved.get('_customer_owner') is None:
+                                saved['_customer_owner'] = owner
+                                saved['_customer_policy'] = 'customer-process-demo-v1'
+                                self.batches._save(saved)
+                            return self._project(saved)
+                        if saved.get('_customer_owner') == owner:
+                            trial_meta = saved.get('_customer_trial_access')
+                            if trial_meta is not None:
+                                if (not isinstance(trial_meta, dict)
+                                        or trial_meta.get('signature') != signature
+                                        or trial_meta.get('source_sha256') != source_sha
+                                        or not isinstance(trial_meta.get('event'), str)
+                                        or not self.trial_access.has_claim_event(owner, trial_meta['event'])):
+                                    raise unavailable()
+                            return self._project(saved)
+                    elif self.trial_access is not None and saved.get('_customer_trial_access') is None:
+                        if not self.trial_access.has_claim_event(owner, event):
+                            expected_binding = ({
+                                'version': QUOTA_VERSION, 'epoch': ledger['epoch'], 'event': event,
+                            } if ledger is not None else None)
+                            files = saved.get('files')
+                            if (saved.get('_customer_owner') != owner
+                                    or saved.get('_customer_upload_quota') != expected_binding
+                                    or reservation.get('status') != 'accepted'
+                                    or reservation.get('owner') != owner
+                                    or reservation.get('batch_id') != batch_id
+                                    or reservation.get('signature') != signature
+                                    or reservation.get('source_sha256') != source_sha
+                                    or saved.get('source_sha256') != source_sha
+                                    or not isinstance(files, list) or len(files) != 1
+                                    or files[0].get('kind') != 'step'
+                                    or files[0].get('sha256') != source_sha):
+                                raise unavailable()
+                            return self._project(saved)
             elif reservation is not None and reservation['status'] == 'accepted':
                 raise unavailable()
             if not exists:
@@ -260,12 +591,27 @@ class CustomerUploadService:
                 retained_bytes = stored_bytes + sum(row.get('size', 0) for state in states for row in state['files'])
                 demand(retained_bytes + 2*len(content) <= MAX_STORE_EXPANDED_BYTES,
                        '当前资料空间已满，请联系工厂处理。', 'customer_upload_limit', 429)
+            if reservation is not None:
+                if (reservation['owner'] != owner or reservation['signature'] != signature
+                        or reservation['batch_id'] != batch_id):
+                    raise WorkbenchError('同一上传请求对应的文件已变化，请使用原文件重试。', 'event_conflict', 409)
+            elif ledger is not None and len(ledger['events']) >= QUOTA_LIMIT:
+                raise WorkbenchError('所有客户合计10次新上传额度已用完；现有订单和报价仍可查看，请联系工厂。',
+                                     'customer_upload_quota_exhausted', 429)
+            access_claim = None
+            if self.trial_access is not None:
+                access_claim = self.trial_access.reserve_upload(
+                    owner, event, batch_id, name, source_sha, signature,
+                    already_accepted_order=bool(exists and reservation and reservation.get('status') == 'accepted'),
+                )
             ledger, _ = quota.reserve(event, owner, batch_id, name, content, source_sha, signature)
             try:
                 self.batches.create(name, content, event)
             except WorkbenchError as error:
                 if error.status in {400, 413, 415} and not self.batches._folder(batch_id).exists():
                     quota.release_validation_failure(ledger, event)
+                    if self.trial_access is not None and access_claim is not None:
+                        self.trial_access.release_validation_failure(owner, access_claim['id'], event)
                 raise
             with self.batches._lock(batch_id):
                 state = self.batches._read(batch_id)
@@ -275,12 +621,21 @@ class CustomerUploadService:
                        and state['files'][0]['sha256'] == source_sha,
                        '客户入口每次只能接收一份 STEP/STP 原文件。', 'invalid_step', 400)
                 binding = {'version': QUOTA_VERSION, 'epoch': ledger['epoch'], 'event': event}
-                if previous_owner is None or state.get('_customer_upload_quota') != binding:
+                access_binding = ({
+                    'version': access_claim['version'], 'access_id': access_claim['id'],
+                    'event': event, 'signature': signature, 'source_sha256': source_sha,
+                } if access_claim is not None else None)
+                if (previous_owner is None or state.get('_customer_upload_quota') != binding
+                        or (access_binding is not None and state.get('_customer_trial_access') != access_binding)):
                     state['_customer_owner'] = owner
                     state['_customer_policy'] = 'customer-process-demo-v1'
                     state['_customer_upload_quota'] = binding
+                    if access_binding is not None:
+                        state['_customer_trial_access'] = access_binding
                     self.batches._save(state)
             quota.accept(ledger, event)
+            if self.trial_access is not None and access_claim is not None:
+                self.trial_access.accept_upload(owner, access_claim['id'], event, batch_id, signature)
             return self._project(state)
 
     @staticmethod
@@ -313,6 +668,51 @@ class CustomerUploadService:
                and len(active) < MAX_ACTIVE_ORDERS,
                '已有订单正在处理，请等待完成后再提交。', 'customer_busy', 429)
 
+    def _validate_single_step_scope(self, state):
+        """Enforce 1 STEP/STP <= 20 MiB with matching source identity before new trial work."""
+        if self.trial_access is None:
+            return
+        name = state.get('name')
+        files = state.get('files')
+        if (not isinstance(name, str) or Path(name).suffix.lower() not in {'.step', '.stp'}
+                or not isinstance(files, list) or len(files) != 1
+                or not isinstance(files[0], dict) or files[0].get('kind') != 'step'
+                or files[0].get('duplicate_of') is not None):
+            raise WorkbenchError(
+                '公开试用每次仅支持单份不超过20 MB的STEP/STP原文件；历史压缩包或多文件资料仍可查看，新增计算请联系工厂通过内部入口处理。',
+                'customer_step_only', 415,
+            )
+        folder = self.batches._folder(state['id'])
+        original = folder / 'original.bin'
+        part_id = files[0].get('id')
+        stored = folder / 'files' / (part_id + '.bin') if isinstance(part_id, str) else None
+        demand(not original.is_symlink() and original.is_file()
+               and stored is not None and not stored.is_symlink() and stored.is_file(),
+               '订单原文件记录不可用。', 'source_conflict', 409)
+        size = original.stat().st_size
+        if size > MAX_CUSTOMER_STEP_BYTES:
+            raise WorkbenchError('单份 STEP/STP 文件不能超过20 MB。', 'too_large', 413)
+        raw = original.read_bytes()
+        source_sha = validate_step(name, raw)
+        part_bytes = stored.read_bytes()
+        expected_signature = digest([name, source_sha])
+        demand(len(part_bytes) == len(raw) == files[0].get('size')
+               and hashlib.sha256(part_bytes).hexdigest() == source_sha
+               and files[0].get('sha256') == source_sha
+               and state.get('source_sha256') == source_sha
+               and state.get('_create_signature') == expected_signature,
+               '订单原文件摘要不一致，无法继续公开试用计算。', 'source_conflict', 409)
+
+    def _precheck_trial_order(self, owner, state, *, allow_approved=False):
+        if self.trial_access is None:
+            return
+        _, source_sha, signature = self._order_identity(state)
+        saved_access = state.get('_customer_trial_access')
+        self.trial_access.precheck_order(
+            owner, state['id'], source_sha, signature,
+            allow_approved=allow_approved and saved_access is None,
+        )
+
     def start(self, owner, batch_id, payload):
         demand(isinstance(payload, dict) and set(payload) == {'event_id', 'expected_revision', 'order_sets'},
                '请只提交订单数量和当前订单版本。')
@@ -330,15 +730,31 @@ class CustomerUploadService:
                        '此订单已提交，请查看当前处理进度。', 'already_started', 409)
                 demand(prepared.get('signature') == digest(payload),
                        '同一处理请求的条件已变化。', 'event_conflict', 409)
+                if not replay:
+                    self._validate_single_step_scope(state)
+                    self._verify_trial_order(owner, state, allow_bind_approved=False)
                 settings = copy.deepcopy(prepared['settings'])
             elif not replay:
+                self._validate_single_step_scope(state)
+                legacy_bindable = (state.get('status') == 'uploaded'
+                                   and not state.get('runs')
+                                   and not state.get('_events')
+                                   and state.get('_customer_trial_access') is None)
+                self._precheck_trial_order(owner, state, allow_approved=legacy_bindable)
                 demand(state['status'] == 'uploaded' and not state.get('runs') and not state.get('_events'),
                        '此订单已提交，请查看当前处理进度。', 'already_started', 409)
                 demand(payload['expected_revision'] == state['revision'],
                        '任务进度已更新，请刷新后重试。', 'revision_conflict', 409)
                 self._active_guard(owner)
+                receipt = self._verify_trial_order(owner, state, allow_bind_approved=legacy_bindable)
                 with self.batches._lock(batch_id):
                     current = self.batches._read(batch_id)
+                    if receipt is not None and current.get('_customer_trial_access') is None:
+                        current['_customer_trial_access'] = {
+                            'version': receipt['version'], 'access_id': receipt['id'],
+                            'event': receipt['event'], 'signature': receipt['signature'],
+                            'source_sha256': receipt['source_sha256'],
+                        }
                     current['_customer_start_request'] = {'event': event, 'signature': digest(payload),
                                                           'settings': copy.deepcopy(settings)}
                     self.batches._save(current)
@@ -361,6 +777,9 @@ class CustomerUploadService:
                 demand(previous == digest(payload), '同一重试请求的条件已变化。', 'event_conflict', 409)
             if replay and not known:
                 raise WorkbenchError('请求编号已用于其他处理步骤。', 'event_conflict', 409)
+            if not replay:
+                self._validate_single_step_scope(state)
+                self._verify_trial_order(owner, state, allow_bind_approved=False)
             if not known:
                 demand(_retryable(state),
                        '当前订单不能再次处理，请查看已保存的拆件和报价。', 'nothing_to_retry', 409)
@@ -434,11 +853,30 @@ class CustomerUploadService:
         prefix = CUSTOMER_API + '/orders/' + batch_id + '/runs/' + run_id + '/'
         return self._manufacturing(batch_id, run_id, prefix)
 
+    def _has_committed_pricing_event(self, batch_id, raw_event_id):
+        if not isinstance(raw_event_id, str):
+            return False
+        try:
+            event = self.batches._event(raw_event_id)
+        except WorkbenchError:
+            return False
+        with self.batches._lock(batch_id):
+            return any(row.get('event_id') == event and row.get('status') == 'committed'
+                       for _, row in self.batches._pricing_records(batch_id))
+
     def process_pricing(self, owner, batch_id, run_id, payload=None):
         """Only this owner's existing order; no upload quota or worker bypass."""
         self._owned(owner, batch_id)
         if payload is None:
             return self.batches.process_pricing.get(batch_id, run_id)
+        if self.trial_access is not None:
+            raw_event = payload.get('event_id') if isinstance(payload, dict) else None
+            if not self._has_committed_pricing_event(batch_id, raw_event):
+                with self._lock():
+                    latest = self._owned(owner, batch_id)
+                    if not self._has_committed_pricing_event(batch_id, raw_event):
+                        self._validate_single_step_scope(latest)
+                        self._verify_trial_order(owner, latest, allow_bind_approved=False)
         value = self.batches.process_pricing.apply(batch_id, run_id, payload)
         return {key: value[key] for key in ('run_id', 'source_run_id', 'replayed', 'already_applied') if key in value} | {
             'order': self.get(owner, batch_id)}

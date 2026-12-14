@@ -381,6 +381,164 @@ class CustomerUploadHTTPTests(unittest.TestCase):
                          [(row['id'], row['sha256'], row['name']) for row in after])
         self.assert_projection(ready)
 
+    def _restart_server(self, *, trial_flow_enabled):
+        for name in ('customer_batches', 'batch_quotes', 'case_quotes', 'orders'):
+            getattr(self.server, name).close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=5)
+        self.server = make_server(self.app, 0, trial_flow_enabled=trial_flow_enabled)
+
+        def processor(row, content):
+            self.calls.append(row['id'])
+            if self.fail_processing:
+                raise ValueError('/srv/private/customer-token internal CAD failure')
+            return customer_geometry(row, content)
+
+        self.server.customer_batches.processor = processor
+        self.server.customer_batches.start_worker()
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.base = 'http://127.0.0.1:' + str(self.server.server_port)
+
+    def _save_profile_and_approve(self, cookie, *, idx=1, consent=False):
+        from workbench_server import TRIAL_STAFF_API
+        profile_status, profile_body, _ = self.request(API + '/trial/profile', {
+            'event_id': f'prof-{idx}',
+            'expected_revision': 0,
+            'company': f'合成测试厂{idx}',
+            'contact_name': '',
+            'contact_method': 'phone',
+            'contact_value': f'1380000{idx:04d}',
+            'manufacturing_type': 'sheet_metal',
+            'contact_consent': consent,
+        }, cookie=cookie)
+        if profile_status == 409:
+            current = self.request(API + '/trial/profile', cookie=cookie)[1]['profile']
+            profile_status = 200
+            profile_body = {'profile': current}
+        self.assertEqual(profile_status, 200, profile_body)
+        current_access = self.request(API + '/trial/access', cookie=cookie)[1]
+        app_status, applied, _ = self.request(API + '/trial/access', {
+            'event_id': f'acc-apply-{idx}',
+            'expected_revision': current_access['revision'],
+            'case_name': f'case-{idx}.step',
+            'note': '端到端合成测试',
+        }, cookie=cookie)
+        self.assertEqual(app_status, 201, applied)
+        leads = self.request(TRIAL_STAFF_API + '?access_status=pending')[1]['leads']
+        lead_id = next(row['id'] for row in leads
+                       if (row['trial_access']['active_request'] or {}).get('id') == applied['request']['id'])
+        ok_status, decided, _ = self.request(
+            TRIAL_STAFF_API + '/' + lead_id + '/access/approve',
+            {
+                'event_id': f'acc-approve-{idx}',
+                'access_id': applied['request']['id'],
+                'expected_revision': applied['request']['revision'],
+                'note': '批准单案例',
+            },
+        )
+        self.assertEqual(ok_status, 200, decided)
+        return lead_id, decided['request']
+
+    def test_trial_flow_gates_http_mutations_preserves_legacy_reads_and_never_auto_runs_ai(self):
+        from unittest.mock import patch
+        # Create historical orders before trial_flow_enabled is turned on:
+        # 1) completed order, 2) failed order, 3) uploaded (not yet started) order.
+        cookie, _ = self.session()
+        done_init = self.upload(cookie, name='legacy-done.step', content=STEP, event='hist-done')[1]
+        self.assertEqual(self.start(cookie, done_init, event='hist-done-start')[0], 202)
+        done_order = self.finish(cookie, done_init['id'])
+        self.assertEqual(done_order['status'], 'completed')
+
+        self.fail_processing = True
+        fail_init = self.upload(
+            cookie, name='legacy-fail.step',
+            content=STEP.replace(b'DATA;', b'DATA;\n/* fail */', 1), event='hist-fail',
+        )[1]
+        self.assertEqual(self.start(cookie, fail_init, event='hist-fail-start')[0], 202)
+        fail_order = self.finish(cookie, fail_init['id'])
+        self.assertIn(fail_order['status'], ('failed', 'completed_with_issues'))
+        self.fail_processing = False
+
+        wait_order = self.upload(
+            cookie, name='legacy-wait.step',
+            content=STEP.replace(b'DATA;', b'DATA;\n/* wait */', 1), event='hist-wait',
+        )[1]
+        self.assertEqual(self.request(API + '/quota', cookie=cookie)[1]['used'], 3)
+
+        # Restart with trial_flow_enabled=True.
+        self._restart_server(trial_flow_enabled=True)
+
+        # Historical GETs (list, order, quote HTML, manufacturing, process-pricing GET) work even before profile/approval.
+        self.assertEqual(self.request(API + '/orders', cookie=cookie)[0], 200)
+        self.assertEqual(self.request(done_order['quote']['quote_url'], cookie=cookie)[0], 200)
+        run_prefix = API + '/orders/' + done_order['id'] + '/runs/' + done_order['quote']['run_id']
+        self.assertEqual(self.request(run_prefix + '/manufacturing', cookie=cookie)[0], 200)
+        plan_status, plan, _ = self.request(run_prefix + '/process-pricing', cookie=cookie)
+        self.assertEqual(plan_status, 200, plan)
+
+        # Save profile (without marketing consent), still unapproved -> upload, start, retry, process-pricing POST all 403.
+        self.request(API + '/trial/profile', {
+            'event_id': 'prof-0',
+            'expected_revision': 0,
+            'company': '合成测试厂0',
+            'contact_name': '',
+            'contact_method': 'phone',
+            'contact_value': '13800000000',
+            'manufacturing_type': 'sheet_metal',
+            'contact_consent': False,
+        }, cookie=cookie)
+        self.assertEqual(self.upload(cookie, name='blocked.step', event='blocked-ev')[0], 403)
+        self.assertEqual(self.start(cookie, wait_order, event='blocked-start')[0], 403)
+        self.assertEqual(self.request(API + '/orders/' + fail_order['id'] + '/retry', {
+            'event_id': 'blocked-retry',
+            'expected_revision': fail_order['revision'],
+        }, cookie=cookie)[0], 403)
+        self.assertEqual(self.request(run_prefix + '/process-pricing', {
+            'event_id': 'blocked-pricing',
+            'expected_revision': plan['expected_revision'],
+            'plan_digest': plan['plan_digest'],
+        }, cookie=cookie)[0], 403)
+        self.assertEqual(self.request(API + '/quota', cookie=cookie)[1]['used'], 3)
+
+        # Already-accepted start replay on done_order returns 202 without scheduling new CAD work.
+        calls_before = len(self.calls)
+        self.assertEqual(self.start(cookie, done_init, event='hist-done-start')[0], 202)
+        self.assertEqual(len(self.calls), calls_before)
+
+        # Replaying historical metered upload over HTTP works without approval and does not consume a new approval.
+        wait_bytes = STEP.replace(b'DATA;', b'DATA;\n/* wait */', 1)
+        replay_status, replay_wait, _ = self.upload(cookie, name='legacy-wait.step', content=wait_bytes, event='hist-wait')
+        self.assertEqual((replay_status, replay_wait['id']), (201, wait_order['id']))
+
+        # First approval binds legacy uploaded wait_order on start WITHOUT charging upload quota again,
+        # and native STEP completion never auto-enqueues AI engineering recognition.
+        self._save_profile_and_approve(cookie, idx=1, consent=False)
+        replay_status_2, replay_wait_2, _ = self.upload(cookie, name='legacy-wait.step', content=wait_bytes, event='hist-wait')
+        self.assertEqual((replay_status_2, replay_wait_2['id']), (201, wait_order['id']))
+        self.assertTrue(self.request(API + '/trial/access', cookie=cookie)[1]['can_upload'])
+        with patch('agent_bridge.is_configured', return_value=True), \
+             patch.object(self.server.customer_batches.engineering_recognition, 'enqueue',
+                          side_effect=AssertionError('Customer STEP must not auto-invoke AI')):
+            self.assertEqual(self.start(cookie, wait_order, event='approved-legacy-start')[0], 202)
+            wait_done = self.finish(cookie, wait_order['id'])
+        self.assertEqual(wait_done['status'], 'completed')
+        self.assertEqual(self.request(API + '/quota', cookie=cookie)[1]['used'], 3)
+
+        # Second new case requires explicit re-application and staff approval.
+        self.assertEqual(self.upload(
+            cookie, name='new-case.step',
+            content=STEP.replace(b'DATA;', b'DATA;\n/* new-case */', 1), event='new-case-ev',
+        )[0], 403)
+        self._save_profile_and_approve(cookie, idx=2, consent=False)
+        up_status, new_order, _ = self.upload(
+            cookie, name='new-case.step',
+            content=STEP.replace(b'DATA;', b'DATA;\n/* new-case */', 1), event='new-case-ev',
+        )
+        self.assertEqual(up_status, 201, new_order)
+        self.assertEqual(self.request(API + '/quota', cookie=cookie)[1]['used'], 4)
+
 
 if __name__ == '__main__':
     unittest.main()

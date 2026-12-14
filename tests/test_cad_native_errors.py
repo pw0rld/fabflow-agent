@@ -6,7 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'src'))
 from cad_manufacturing import CadManufacturingService, NATIVE_DIAGNOSTIC_CHARS, validate_geometry
@@ -180,6 +180,91 @@ class ExportValidationTests(unittest.TestCase):
         self.solid['export_validation'] = {**rejected, 'max_bound_delta_limit_mm': .1}
         with self.assertRaises(RecordError):
             validate_geometry(self.geometry, self.SHA)
+
+
+class ExtractLimitedReturnCodeTests(unittest.TestCase):
+    """Unit tests for _extract_limited return-code handling in CadManufacturingService.
+
+    Uses MagicMock to inject WorkerResult values; never runs actual CAD or
+    subprocesses.  Verifies that:
+    - returncode=None (unexpected incomplete run) raises WorkbenchError without
+      calling _native_error (which would TypeError on None < 0).
+    - returncode != 0 raises WorkbenchError via _native_error.
+    - returncode == 0, limit_reason=None is accepted as success (no raise).
+    - Error messages never contain command-line paths or log content.
+    """
+
+    def _make_service(self):
+        svc = CadManufacturingService.__new__(CadManufacturingService)
+        svc.native_python = '/isolated/native/python'
+        return svc
+
+    def _make_result(self, *, returncode, limit_reason=None,
+                     stdout_tail='', stderr_tail='',
+                     stdout_total_bytes=None, stderr_total_bytes=None,
+                     elapsed_seconds=0.1, observed_peak_rss_bytes=None):
+        r = MagicMock()
+        r.returncode = returncode
+        r.limit_reason = limit_reason
+        r.stdout_tail = stdout_tail
+        r.stderr_tail = stderr_tail
+        r.stdout_total_bytes = stdout_total_bytes
+        r.stderr_total_bytes = stderr_total_bytes
+        r.elapsed_seconds = elapsed_seconds
+        r.observed_peak_rss_bytes = observed_peak_rss_bytes
+        return r
+
+    def test_returncode_none_raises_workbench_error_not_typeerror(self):
+        """returncode=None must raise WorkbenchError, never TypeError from None<0."""
+        svc = self._make_service()
+        result = self._make_result(returncode=None, limit_reason=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            output = Path(td)
+            # Patch at the source module so the local import inside the method
+            # resolves to our mock.
+            with patch('cad_worker_limits.run_limited', return_value=result):
+                with self.assertRaises(WorkbenchError) as ctx:
+                    svc._extract_limited.__func__(
+                        svc, output / 'input.step', output)
+        # Must be WorkbenchError, not TypeError.
+        self.assertIsInstance(ctx.exception, WorkbenchError)
+        msg = str(ctx.exception)
+        # Must not expose command-line paths or log content.
+        self.assertNotIn('/isolated', msg)
+        self.assertNotIn('cad_geometry', msg)
+
+    def test_returncode_nonzero_raises_via_native_error(self):
+        """Non-zero returncode triggers _native_error; TypeError must not occur."""
+        svc = self._make_service()
+        result = self._make_result(
+            returncode=1, limit_reason=None,
+            stderr_tail=json.dumps({'error': '几何读取失败'}) + '\n',
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            output = Path(td)
+            with patch('cad_worker_limits.run_limited', return_value=result):
+                with self.assertRaises(WorkbenchError) as ctx:
+                    svc._extract_limited.__func__(
+                        svc, output / 'input.step', output)
+        self.assertIsInstance(ctx.exception, WorkbenchError)
+        self.assertIn('几何读取失败', str(ctx.exception))
+
+    def test_returncode_zero_no_limit_is_accepted(self):
+        """returncode=0, no limit_reason: _extract_limited must not raise."""
+        svc = self._make_service()
+        result = self._make_result(returncode=0, limit_reason=None)
+
+        with tempfile.TemporaryDirectory() as td:
+            output = Path(td)
+            with patch('cad_worker_limits.run_limited', return_value=result):
+                # Should complete without raising.
+                try:
+                    svc._extract_limited.__func__(
+                        svc, output / 'input.step', output)
+                except WorkbenchError as exc:
+                    self.fail(f'_extract_limited raised unexpectedly: {exc}')
 
 
 if __name__ == '__main__':

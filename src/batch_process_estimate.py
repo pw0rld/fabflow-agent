@@ -68,20 +68,36 @@ def safe_quantities(value):
 
 def _adopt_material(line, bodies, settings):
     """An estimating choice creates a new run, never rewrites CAD metadata."""
-    from batch_quote_costing import _material, PROFILES
+    from batch_quote_costing import _material_resolution, PROFILES
     from batch_material_prices import resolve_material_price, VERSION as MARKET_VERSION
-    raw, profile, basis, known = _material(bodies, settings['material_profile'],
-                                         market=settings.get('rate_profile') == MARKET_VERSION)
+    market = settings.get('rate_profile') == MARKET_VERSION
+    raw, profile, basis, status = _material_resolution(
+        bodies, settings['material_profile'], market=market)
+    known = status == 'supported'
     stainless_hint = bool(re.search(r'不锈钢|stainless', str(line.get('document') or ''), re.I))
-    assumed_stainless = not known and stainless_hint
+    assumed_stainless = (status == 'fallback' and stainless_hint
+                         and not (isinstance(raw, str) and re.search(r'碳|CARBON', raw, re.I)))
     if assumed_stainless:
         profile, basis = 'ss304', MATERIAL_LABEL
         line['material_estimation_label'] = MATERIAL_LABEL
     else:
         line.pop('material_estimation_label', None)
+    if profile is None:
+        for key in ('material_price_snapshot', 'material_price_original_rate',
+                    'material_price_tax_included', 'material_price_vat_rate_percent',
+                    'material_price_source_kind', 'material_price_source',
+                    'material_price_quote_date', 'material_price_reference_id'):
+            line.pop(key, None)
+        line.update(material_raw=raw, material_profile=None, material_assumption=basis,
+                    density_kg_m3=None, material_rate=None, confidence='unavailable',
+                    weight_basis=basis, estimated_net_weight_kg=None,
+                    estimated_set_net_weight_kg=None, estimated_total_net_weight_kg=None)
+        if basis and basis not in line.get('notes', []):
+            line.setdefault('notes', []).append(basis)
+        return
     line.update(material_raw=raw, material_profile=profile, material_assumption=basis,
                 density_kg_m3=PROFILES[profile]['density'], confidence='cad_material' if known else 'assumed_material')
-    if settings.get('rate_profile') == MARKET_VERSION:
+    if market:
         price = resolve_material_price(profile, raw, settings)
         line.update(material_price_snapshot=price, material_rate=price['normalized_net_rate'],
                     material_price_original_rate=price['adopted_rate_cny_per_kg'],
@@ -95,7 +111,8 @@ def _adopt_material(line, bodies, settings):
         weight = volume * Decimal(PROFILES[profile]['density']) / Decimal('1000000000')
         line.update(estimated_net_weight_kg=scalar(weight),
                     estimated_set_net_weight_kg=scalar(weight * line['quantity_per_set']),
-                    estimated_total_net_weight_kg=scalar(weight * line['quantity_total']))
+                    estimated_total_net_weight_kg=scalar(weight * line['quantity_total']),
+                    weight_basis='原生单件体积 × 密度 ' + PROFILES[profile]['density'] + ' kg/m³；' + basis)
 
 
 def estimate_line(line, bodies, settings, source_sha256, *, route_assumption=None):
@@ -145,9 +162,10 @@ def estimate_line(line, bodies, settings, source_sha256, *, route_assumption=Non
     costs = {key: ZERO for key in COST_KEYS}
     known = False
     adopted_route = route_assumption == ROUTE_ID and receipt.get('bend_count') is None
+    adopted_profile = line.get('material_profile')
     volume = number(line.get('volume_mm3'), positive=True)
     density, rate = number(line.get('density_kg_m3'), positive=True), number(line.get('material_rate'), positive=True)
-    if volume is not None and density is not None and rate is not None:
+    if adopted_profile is not None and volume is not None and density is not None and rate is not None:
         net = volume * density / Decimal('1000000000')
         usage = net / YIELD
         line['material_usage_kg'] = scalar(usage)
@@ -157,7 +175,17 @@ def estimate_line(line, bodies, settings, source_sha256, *, route_assumption=Non
             'native_volume_mm3': scalar(volume), 'net_weight_kg': scalar(net), 'usage_kg': scalar(usage),
             'utilization': text(YIELD), 'utilization_is_assumption': True,
             'material_source': 'native_cad' if line.get('confidence') == 'cad_material' else 'order_estimation_assumption'}
+    elif adopted_profile is None:
+        out['material'] = {'basis': line.get('material_assumption') or '原生材料待工程采用或配置；未按默认材料估算重量或材料费',
+            'native_volume_mm3': scalar(volume), 'net_weight_kg': None, 'usage_kg': None,
+            'material_source': 'pending_adoption'}
+        _block(out, 'material_adoption_required',
+               line.get('material_assumption') or '原生材料未配置或赋材待核对，需工程确认采用材料与价格后核价。')
     else:
+        out['material'] = {'basis': '原生封闭实体净体积已整理；材料采用密度或价格尚未落实',
+            'native_volume_mm3': scalar(volume), 'net_weight_kg': line.get('estimated_net_weight_kg'),
+            'usage_kg': None,
+            'material_source': 'native_cad' if line.get('confidence') == 'cad_material' else 'order_estimation_assumption'}
         _block(out, 'material_price_required', '材料估算采用价或原生净体积尚未落实。')
     for field, kind, label, unit_scale in (
         ('cut_length_mm', 'laser_cut', '切割行程暂估', Decimal(1000)),
@@ -216,7 +244,7 @@ def estimate_line(line, bodies, settings, source_sha256, *, route_assumption=Non
         total_price = Decimal(money(unit_price))*quantity
         out.update(status='partial' if out['blockers'] else 'estimated',
                    estimated_cost_subtotal=money(subtotal), estimated_price_subtotal=money(total_price),
-                   known_cost_components={key: None if key == 'material_cost' and not out['material']
+                   known_cost_components={key: None if key == 'material_cost' and not out['material'].get('usage_kg')
                                           else money(value) for key, value in costs.items()})
         if not out['blockers']:
             line.update({key: money(value) for key, value in costs.items()})

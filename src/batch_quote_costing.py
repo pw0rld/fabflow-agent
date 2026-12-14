@@ -18,7 +18,8 @@ from urllib.parse import quote
 
 from batch_material_prices import VERSION as MARKET_VERSION, resolve_material_price, validate_material_pricing
 from batch_artifact_preview import PREVIEW_FILES, render_artifact_preview
-from cad_material import is_placeholder_material_name, material_grade_candidate
+from cad_bom import validate_material
+from cad_material import _grade_tokens, is_placeholder_material_name
 
 
 PROFILES = {
@@ -96,55 +97,547 @@ def _money(value):
 
 
 def _grade(raw, *, market=False):
-    """Recognize explicit grades only; generic Steel is not a known Q235 grade."""
-    if not isinstance(raw, str):
+    """Recognize explicit bounded grades only; generic text or dimensions never qualify."""
+    status, profile, _ = _classify_material_text(raw, market=market)
+    return profile if status == 'supported' else None
+
+
+_STRUCTURAL_PART_SUFFIXES = (
+    '板', '支架', '支座', '底座', '机箱', '箱体', '外壳', '罩壳', '折弯件', '焊接件',
+)
+_CHINESE_FASTENER_TERMS = (
+    '螺钉', '螺栓', '螺母', '垫圈', '弹垫', '平垫', '铆螺母', '螺丝',
+    '压铆螺柱', '压铆螺钉', '自攻钉', '紧定螺钉',
+)
+_METRIC_FASTENER_RE = re.compile(
+    r'(?:^|[^A-Z0-9])M[1-9][0-9]{0,2}(?:\.[0-9]+)?\s*[X×*＊]\s*[1-9][0-9]{0,3}(?:\.[0-9]+)?'
+    r'(?:\s*[X×*＊]\s*[1-9][0-9]{0,3}(?:\.[0-9]+)?)?(?:MM|L)?(?:$|[^A-Z0-9])'
+)
+_PEM_FASTENER_RE = re.compile(
+    r'(?:^|[^A-Z0-9])(?:'
+    r'(?:CLSS?|BSOS?|BSON?|FHS?|FEH?|SP?)-(?:M[1-9][0-9]{0,2}(?:\.[0-9]+)?|[0-9]{3,4})-[0-9]+'
+    r'|CLSS?[\s_-][A-Z0-9][A-Z0-9_-]*'
+    r')(?:$|[^A-Z0-9])'
+)
+_STANDARD_CODE_RE = re.compile(
+    r'(?:^|[^A-Z0-9])(?:'
+    r'DIN(?:\s+EN)?(?:\s+ISO)?[\s_-]?[1-9][0-9]{0,4}(?:\.[0-9]+)?[A-C]?'
+    r'|ISO[\s_-]?[1-9][0-9]{1,4}(?:[.-][0-9]+)?'
+    r'|GB(?:/T|-T|T)[\s_-]?[1-9][0-9]{0,4}(?:\.[0-9]+)?(?:-[0-9]{2,4})?'
+    r'|GB\s?[1-9][0-9]{1,4}(?:\.[0-9]+)?(?:-[0-9]{2,4})?'
+    r'|GB[-_](?:[1-9][0-9]{2,4}|[1-9][0-9]\.[0-9]+)(?:-[0-9]{2,4})?'
+    r')(?:$|[^A-Z0-9])'
+)
+_GENERIC_UNSPECIFIED_MATERIALS = {
+    'DEFAULT', 'UNASSIGNED', 'UNKNOWN', 'UNSPECIFIED', 'NONE', 'NA', 'TBD',
+    'MATERIAL', 'CUSTOM', 'GENERIC', 'BYLAYER', 'USERDEFINED', 'SHEETMETAL',
+    '未指定', '未知', '未定义', '未赋材', '默认', '默认材质', '默认材料',
+    '普通材质', '自定义', '待定', '待确认', '材料', '材质', '金属', '板材', '钣金', '钣金件', '金属板',
+}
+_GENERIC_BROAD_STEEL_MATERIALS = {
+    'STEEL', 'SHEETSTEEL', 'STEELPLATE', 'STEELSHEET',
+    'STEELGENERIC', 'GENERALSTEEL',
+    '钢', '钢材', '钢板',
+}
+_GENERIC_CARBON_STEEL_MATERIALS = {
+    'CARBONSTEEL', 'PLAINCARBONSTEEL', 'MILDCARBONSTEEL', 'MILDSTEEL',
+    'STRUCTURALSTEEL', 'CARBONSTEELPLATE', 'CARBONSTEELSHEET',
+    'STEELCARBON', 'STEELPLAIN', 'IRON',
+    '碳钢', '普通碳钢', '普通碳素钢', '碳素钢', '碳素结构钢', '结构钢',
+    '碳钢板', '铁', '铁板',
+}
+_EXPLICIT_CARBON_STEEL_RE = re.compile(
+    r'(?<![A-Z0-9])(?:PLAIN|MILD|CARBON|STRUCTURAL|IRON)(?![A-Z0-9])|碳|结构钢|铁',
+    re.I,
+)
+_GENERIC_FAMILY_HINTS = {
+    '不锈钢': 'stainless', '不锈钢板': 'stainless',
+    'STAINLESS': 'stainless', 'STAINLESSSTEEL': 'stainless',
+    'STAINLESSSTEELPLATE': 'stainless', 'STAINLESSSTEELSHEET': 'stainless',
+    '铝合金': 'aluminium', '铝': 'aluminium', '铝板': 'aluminium', '铝合金板': 'aluminium',
+    'ALUMINUM': 'aluminium', 'ALUMINIUM': 'aluminium',
+    'ALUMINUMALLOY': 'aluminium', 'ALUMINIUMALLOY': 'aluminium',
+    'ALUMINUMPLATE': 'aluminium', 'ALUMINIUMPLATE': 'aluminium',
+    'ALUMINUMSHEET': 'aluminium', 'ALUMINIUMSHEET': 'aluminium',
+}
+_PROFILE_FAMILY = {
+    'carbon_steel': 'steel', 'spcc': 'steel',
+    'ss304': 'stainless', 'ss316': 'stainless', 'al5052': 'aluminium',
+}
+_CARBON_STEEL_GRADE_KEYS = {
+    'steel:Q235', 'steel:Q235A', 'steel:Q235B', 'steel:Q235C', 'steel:Q235D',
+    'steel:Q355', 'steel:Q355A', 'steel:Q355B', 'steel:Q355C', 'steel:Q355D', 'steel:Q355E',
+    'steel:S235JR', 'steel:ASTMA36', 'steel:AISI1018',
+}
+_GRADE_KEY_PROFILES = {
+    **{key: 'carbon_steel' for key in _CARBON_STEEL_GRADE_KEYS},
+    'stainless:304': 'ss304',
+    'stainless:304L': 'ss304',
+    'stainless:316': 'ss316',
+    'stainless:316L': 'ss316',
+    'aluminium:5052': 'al5052',
+    'aluminium:5052H32': 'al5052',
+}
+_MARKET_GRADE_KEY_PROFILES = {
+    'steel:SPCC': 'spcc',
+    'steel:DC01': 'spcc',
+}
+_DIMENSION_TAIL_RE = re.compile(
+    r'\s*[0-9]+(?:\.[0-9]+)?(?:\s*[X×*＊]\s*[0-9]+(?:\.[0-9]+)?)+(?:\s*MM)?$',
+    re.I,
+)
+_GENERIC_STEEL_HEAD_RE = re.compile(
+    r'^(?:(?:PLAIN[\s_\-–—]+|MILD[\s_\-–—]+|CARBON[\s_\-–—]+|STRUCTURAL[\s_\-–—]+|SHEET[\s_\-–—]+)?STEEL'
+    r'(?:[\s_\-–—]+(?:PLATE|SHEET|STRIP|BAR|FLAT|TUBE|PIPE|PART))?'
+    r'|(?:普通)?(?:碳素)?(?:碳钢|钢材|钢板|铁板|钣金(?:件)?|板材))$',
+    re.I,
+)
+_GENERIC_STAINLESS_HEAD_RE = re.compile(
+    r'^(?:STAINLESS(?:[\s_\-–—]*STEEL)?(?:[\s_\-–—]+(?:PLATE|SHEET|STRIP|BAR|PART))?|不锈钢(?:板|件)?)$',
+    re.I,
+)
+_GENERIC_ALUMINIUM_HEAD_RE = re.compile(
+    r'^(?:ALUMIN(?:I)?UM(?:[\s_\-–—]+ALLOY)?(?:[\s_\-–—]+(?:PLATE|SHEET|STRIP|BAR|PART))?|铝(?:合金)?(?:板|件)?)$',
+    re.I,
+)
+_CONTEXTUAL_ALUMINIUM_RE = re.compile(
+    r'(?:MATERIAL(?:\s+GRADE)?|GRADE|材质|材料|牌号)[\s:：=]+'
+    r'(5052(?:[\s-]*H32)?|6061(?:[\s-]*T6)?|6063(?:[\s-]*T5)?)(?![A-Z0-9])',
+    re.I,
+)
+_CLAUSE_SPLIT_RE = re.compile(
+    r'(?<!\bGB)(?<!\bJB)(?<!\bYB)(?<!\bYS)(?<!\bQB)(?<!\bHG)(?<!\bN)/(?!T\b)(?!A\b)|[|;；+＋、]',
+    re.I,
+)
+_DESCRIPTION_MATERIAL_RE = re.compile(
+    r'(?<![A-Z0-9])(?:'
+    r'POM(?:-[A-Z0-9]+)?|DELRIN|ACETAL|PA66?|PA12|PTFE|TEFLON|PEEK|PMMA|ACRYLIC|PVC|ABS|UHMWPE|HDPE|PC|FR4|G10|BAKELITE|EPDM|NBR'
+    r'|H(?:59|62|65|68|70)|HPB59(?:-[1-3])?|QSN[0-9.-]+|C(?:1100|1020|2680|2800|3604)|T[1-3]|TU[12]|BRASS|COPPER|BRONZE'
+    r'|TC4|TA[1-4]|TI-?6AL-?4V|TITANIUM|AZ(?:31|91)[A-Z]?|MAGNESIUM|ZAMAK[0-9]*'
+    r'|(?:AL(?:UMINIUM|UMINUM)?[\s:-]*)?(?:1060|2024|5083|6061|6063|6082|7075|ADC12)(?:[\s-]*T[0-9]+)?'
+    r'|(?:SUS|SS|AISI)[\s:-]*(?!(?:304L?|316L?|1018)(?![A-Z0-9]))[0-9]{2,4}[A-Z0-9]*'
+    r'|45#|40CR|42CRMO|20CRMNTI|CR12MOV|SKD11|SKH51|65MN|GCR15|S45C|SCM440'
+    r')(?![A-Z0-9])'
+    r'|(?:聚甲醛|赛钢|尼龙|铁氟龙|聚四氟乙烯|亚克力|有机玻璃|聚碳酸酯|电木|硅胶|聚氨酯|黄铜|紫铜|红铜|青铜|钛合金|镁合金|锌合金|45钢)',
+    re.I,
+)
+_LABELLED_MATERIAL_RE = re.compile(
+    r'(?:MATERIAL(?:\s+NAME|\s+GRADE)?|GRADE|材质|材料|牌号)\s*[:：=]\s*([^\n;；,，]+)',
+    re.I,
+)
+
+
+def _is_standard_hardware_name(name):
+    """Identify explicit standard fasteners without catching M8-/M10- custom parts."""
+    if not isinstance(name, str) or not name.strip():
+        return False
+    stem = re.sub(r'\.(?:step|stp)$', '', name.strip(), flags=re.I).strip()
+    if not stem:
+        return False
+    upper = stem.upper()
+    if (_METRIC_FASTENER_RE.search(upper) or _PEM_FASTENER_RE.search(upper)
+            or _STANDARD_CODE_RE.search(upper)):
+        return True
+    if any(term in stem for term in _CHINESE_FASTENER_TERMS):
+        return not stem.endswith(_STRUCTURAL_PART_SUFFIXES)
+    return False
+
+
+def _grade_key_to_profile(grade_key, *, market=False):
+    if market and grade_key in _MARKET_GRADE_KEY_PROFILES:
+        return _MARKET_GRADE_KEY_PROFILES[grade_key]
+    return _GRADE_KEY_PROFILES.get(grade_key)
+
+
+def _literal_spans(text, literal):
+    pattern = r'(?<![A-Z0-9])' + re.escape(literal) + r'(?![A-Z0-9])'
+    return [(match.start(), match.end()) for match in re.finditer(pattern, text, re.I)]
+
+
+def _is_dimension_or_unit_number(text, start, end):
+    return bool(
+        re.search(r'[0-9](?:\.[0-9]+)?\s*[xX×*＊]\s*$', text[:start])
+        or re.match(r'^\s*[xX×*＊]\s*[0-9]', text[end:])
+        or re.match(r'^\s*(?:mm|cm|kg)\b', text[end:], re.I)
+    )
+
+
+def _bounded_grade_tokens(text, *, family_hint=None):
+    if not isinstance(text, str) or not text.strip():
+        return []
+    candidates = list(_grade_tokens(text))
+    if len(text) <= 1988:
+        if family_hint == 'stainless' and not re.search(r'不锈钢|STAINLESS', text, re.I):
+            for identity in _grade_tokens('STAINLESS ' + text):
+                if identity not in candidates and _literal_spans(text, identity[1]):
+                    candidates.append(identity)
+        elif family_hint == 'aluminium' and not re.search(r'铝|ALUMINIUM|ALUMINUM', text, re.I):
+            for identity in _grade_tokens('ALUMINIUM ' + text):
+                if identity not in candidates and _literal_spans(text, identity[1]):
+                    candidates.append(identity)
+    for match in _CONTEXTUAL_ALUMINIUM_RE.finditer(text):
+        literal = match.group(1).strip()
+        key = 'aluminium:' + re.sub(r'[\s:-]+', '', literal).upper()
+        identity = (key, literal)
+        if identity not in candidates:
+            candidates.append(identity)
+    filtered = []
+    for key, literal in candidates:
+        spans = _literal_spans(text, literal)
+        if re.fullmatch(r'[0-9]+', literal) and spans and all(
+                _is_dimension_or_unit_number(text, start, end) for start, end in spans):
+            continue
+        filtered.append((key, literal, spans))
+    return filtered
+
+
+def _other_material_matches(text, token_spans=()):
+    literals, norms = [], set()
+    for match in _DESCRIPTION_MATERIAL_RE.finditer(text):
+        start, end = match.start(), match.end()
+        if any(not (end <= t_start or start >= t_end) for t_start, t_end in token_spans):
+            continue
+        literal = match.group(0).strip()
+        literals.append(literal)
+        norms.add(re.sub(r'[\s\-:]+', '', literal).upper())
+    return literals, norms
+
+
+def _compatible_family(families):
+    concrete = {fam for fam in families if fam and fam != 'broad_steel'}
+    if len(concrete) > 1:
+        return False
+    if 'broad_steel' in families and concrete and next(iter(concrete)) not in {'steel', 'stainless'}:
+        return False
+    return True
+
+
+def _has_cross_family_words(text, token_family):
+    non_stainless = re.sub(r'STAINLESS[\s_\-–—]*STEEL|不锈钢(?:板|材)?', ' ', text, flags=re.I)
+    return bool(
+        (token_family != 'stainless' and re.search(r'不锈钢|STAINLESS', text, re.I))
+        or (token_family != 'aluminium' and re.search(r'铝合金|铝板|ALUMIN(?:I)?UM', text, re.I))
+        or (token_family != 'steel' and re.search(
+            r'(?<![A-Z0-9])(?:STEEL|CARBON|MILD|IRON)(?![A-Z0-9])|碳钢|碳素钢|普通碳|钢材|钢板|铁板',
+            non_stainless, re.I))
+    )
+
+
+def _classify_clause(text, *, market=False):
+    if not isinstance(text, str) or not text.strip():
+        return 'fallback', None, None, None
+    stripped = text.strip()
+    if is_placeholder_material_name(stripped):
+        return 'fallback', None, None, None
+    compact = re.sub(r'[\s_\-–—:：,，.()/（）【】\[\]]+', '', stripped).upper()
+    if not compact or compact in _GENERIC_UNSPECIFIED_MATERIALS:
+        return 'fallback', None, None, None
+    if compact in _GENERIC_BROAD_STEEL_MATERIALS:
+        return 'fallback', None, 'broad_steel', None
+    if compact in _GENERIC_CARBON_STEEL_MATERIALS:
+        return 'fallback', None, 'steel', None
+    if compact in _GENERIC_FAMILY_HINTS:
+        family = _GENERIC_FAMILY_HINTS[compact]
+        return 'generic_family', None, family, family.upper()
+    tokens = _bounded_grade_tokens(stripped)
+    token_keys = {key for key, _, _ in tokens}
+    token_spans = [span for _, _, spans in tokens for span in spans]
+    _, other_norms = _other_material_matches(stripped, token_spans)
+    if len(token_keys) > 1 or len(other_norms) > 1:
+        return 'conflict', None, None, compact
+    if len(token_keys) == 1:
+        grade_key = next(iter(token_keys))
+        token_family = grade_key.split(':', 1)[0]
+        if _has_cross_family_words(stripped, token_family) or other_norms:
+            return 'conflict', None, None, compact
+        recognized = _grade_key_to_profile(grade_key, market=market)
+        if recognized is not None:
+            return 'supported', recognized, token_family, grade_key
+        return 'unsupported', None, token_family, grade_key
+    if not other_norms:
+        dim_match = _DIMENSION_TAIL_RE.search(stripped)
+        if dim_match:
+            head = stripped[:dim_match.start()].strip()
+            if _GENERIC_STEEL_HEAD_RE.fullmatch(head):
+                steel_family = 'steel' if _EXPLICIT_CARBON_STEEL_RE.search(head) else 'broad_steel'
+                return 'fallback', None, steel_family, None
+            if _GENERIC_STAINLESS_HEAD_RE.fullmatch(head):
+                return 'generic_family', None, 'stainless', 'STAINLESS'
+            if _GENERIC_ALUMINIUM_HEAD_RE.fullmatch(head):
+                return 'generic_family', None, 'aluminium', 'ALUMINIUM'
+    return 'unsupported', None, None, next(iter(other_norms)) if len(other_norms) == 1 else compact
+
+
+def _classify_clauses(text, *, market=False):
+    if not isinstance(text, str) or not text.strip():
+        return 'fallback', None, None, None
+    clauses = [item.strip() for item in _CLAUSE_SPLIT_RE.split(text) if item and item.strip()]
+    if not clauses:
+        return 'fallback', None, None, None
+    parsed = [_classify_clause(clause, market=market) for clause in clauses]
+    if any(row[0] == 'conflict' for row in parsed):
+        return 'conflict', None, None, None
+    supported_rows = [row for row in parsed if row[0] == 'supported']
+    supported_keys = {row[3] for row in supported_rows}
+    unsupported_rows = [row for row in parsed if row[0] == 'unsupported']
+    unsupported_keys = {row[3] for row in unsupported_rows if row[3]}
+    families = {row[2] for row in parsed if row[2] is not None}
+    if (len(supported_keys) > 1 or len(unsupported_keys) > 1
+            or (supported_keys and unsupported_keys) or not _compatible_family(families)):
+        return 'conflict', None, None, None
+    if len(supported_keys) == 1:
+        _, profile, family, grade_key = supported_rows[0]
+        return 'supported', profile, family, grade_key
+    if len(unsupported_keys) == 1:
+        target_family = unsupported_rows[0][2]
+        if any(row[0] in {'fallback', 'generic_family'} and row[2] is not None
+               and (target_family is None or not _compatible_family({row[2], target_family}))
+               for row in parsed):
+            return 'conflict', None, None, None
+        return 'unsupported', None, target_family, next(iter(unsupported_keys))
+    concrete = [fam for fam in families if fam != 'broad_steel']
+    if any(row[0] == 'generic_family' for row in parsed):
+        family = concrete[0]
+        return 'generic_family', None, family, family.upper()
+    family = concrete[0] if concrete else ('broad_steel' if families else None)
+    return 'fallback', None, family, None
+
+
+def _classify_material_text(text, *, market=False):
+    kind, profile, _, key = _classify_clauses(text, market=market)
+    if kind == 'generic_family':
+        return 'unsupported', None, key
+    return kind, profile, key
+
+
+def _extract_description_material(description, *, placeholder_name=False, family_hint=None, market=False):
+    if not isinstance(description, str) or not description.strip():
         return None
-    compact = re.sub(r'[\s_\-]+', '', raw.upper())
-    if market and re.fullmatch(r'(?:SPCC|DC01)', compact):
-        return 'spcc'
-    if re.search(r'(?:^|[^0-9])(?:SUS|SS|AISI)?316L?(?:$|[^0-9])', compact):
-        return 'ss316'
-    if re.search(r'(?:^|[^0-9])(?:SUS|SS|AISI)?304L?(?:$|[^0-9])', compact):
-        return 'ss304'
-    if re.search(r'(?:Q235[A-D]?|Q355[A-E]?|S235JR|ASTMA36|AISI1018)', compact):
-        return 'carbon_steel'
-    if re.search(r'(?:^|[^0-9])5052(?:H32)?(?:$|[^0-9])', compact):
-        return 'al5052'
+    stripped = description.strip()
+    tokens = _bounded_grade_tokens(stripped, family_hint=family_hint)
+    token_keys = {key for key, _, _ in tokens}
+    token_literals = [literal for _, literal, _ in tokens]
+    token_spans = [span for _, _, spans in tokens for span in spans]
+    other_literals, other_norms = _other_material_matches(stripped, token_spans)
+    if len(token_keys) > 1 or len(other_norms) > 1:
+        return 'conflict', None, token_literals + other_literals, None, None
+    if len(token_keys) == 1:
+        grade_key, literal, _ = tokens[0]
+        token_family = grade_key.split(':', 1)[0]
+        if _has_cross_family_words(stripped, token_family) or other_norms:
+            return 'conflict', None, [literal] + other_literals, None, None
+        recognized = _grade_key_to_profile(grade_key, market=market)
+        if recognized is not None:
+            return 'supported', recognized, [literal], token_family, grade_key
+        return 'unsupported', None, [literal], token_family, grade_key
+    if len(other_norms) == 1:
+        return 'unsupported', None, other_literals[:1], None, next(iter(other_norms))
+    if placeholder_name:
+        labelled = _LABELLED_MATERIAL_RE.search(stripped)
+        candidate = labelled.group(1).strip() if labelled else (
+            stripped if len(stripped) <= 40 and not re.search(r'\s', stripped) else None
+        )
+        if candidate and not is_placeholder_material_name(candidate):
+            kind, profile, family, norm = _classify_clauses(candidate, market=market)
+            if kind == 'generic_family':
+                return 'unsupported', None, [candidate], family, norm
+            if kind != 'fallback':
+                return kind, profile, [candidate], family, norm
     return None
 
 
+def _classify_entry_material(entry, *, market=False):
+    name_kind, name_profile, name_family, name_key = _classify_clauses(entry['name'], market=market)
+    if name_kind == 'conflict':
+        return 'conflict', None, None, None, []
+    hint = name_family if name_kind == 'generic_family' else None
+    parsed_desc = _extract_description_material(
+        entry['description'], placeholder_name=False, family_hint=hint, market=market
+    )
+    if parsed_desc is None:
+        return name_kind, name_profile, name_family, name_key, []
+    desc_status, desc_profile, desc_literals, desc_family, desc_key = parsed_desc
+    if desc_status == 'conflict':
+        return 'conflict', None, None, None, desc_literals
+    if desc_status == 'supported':
+        if name_kind == 'supported':
+            if name_key != desc_key:
+                return 'conflict', None, None, None, desc_literals
+            return 'supported', name_profile, name_family, name_key, desc_literals
+        if name_kind == 'generic_family':
+            if name_family != desc_family:
+                return 'conflict', None, None, None, desc_literals
+            return 'supported', desc_profile, desc_family, desc_key, desc_literals
+        if name_kind == 'fallback':
+            if name_family is not None and not _compatible_family({name_family, desc_family}):
+                return 'conflict', None, None, None, desc_literals
+            return 'supported', desc_profile, desc_family, desc_key, desc_literals
+        return 'conflict', None, None, None, desc_literals
+    if name_kind == 'supported':
+        return 'conflict', None, None, None, desc_literals
+    if name_kind == 'generic_family':
+        if desc_family != name_family and not (
+                name_family == 'stainless' and desc_family is None
+                and re.match(r'^(?:SUS|SS|AISI)', desc_key or '')):
+            return 'conflict', None, None, None, desc_literals
+        return 'unsupported', None, name_family, desc_key, desc_literals
+    if name_kind == 'fallback':
+        if name_family is not None:
+            if desc_family is not None and not _compatible_family({name_family, desc_family}):
+                return 'conflict', None, None, None, desc_literals
+            if name_family == 'steel' and desc_family is None and not re.match(
+                    r'^(?:45#|40CR|42CRMO|20CRMNTI|CR12MOV|SKD11|SKH51|65MN|GCR15|S45C|SCM440|45钢)$',
+                    desc_key or ''):
+                return 'conflict', None, None, None, desc_literals
+        return 'unsupported', None, desc_family or name_family, desc_key, desc_literals
+    if name_key != desc_key:
+        return 'conflict', None, None, None, desc_literals
+    return 'unsupported', None, name_family or desc_family, name_key, desc_literals
+
+
+def _classify_solid_material(value, *, market=False):
+    if value is None or value == {}:
+        return 'fallback', None, set(), None
+    if not isinstance(value, dict):
+        return 'incomplete', None, set(), None
+    raw = set()
+    original = value.get('value')
+    if isinstance(original, str) and original.strip() and not is_placeholder_material_name(original):
+        raw.add(original.strip())
+    if 'entries' in value:
+        if isinstance(value.get('entries'), list):
+            for item in value['entries'][:128]:
+                if isinstance(item, dict):
+                    entry_name = item.get('name')
+                    if isinstance(entry_name, str) and entry_name.strip() and not is_placeholder_material_name(entry_name):
+                        raw.add(entry_name.strip())
+        try:
+            validate_material(value)
+        except (ValueError, TypeError, KeyError):
+            return 'incomplete', None, raw, None
+        if value['status'] == 'unresolved' and value['warnings']:
+            return 'incomplete', None, raw, None
+        entries = value['entries']
+        if not entries:
+            return 'fallback', None, set(), None
+        if any(not entry['name'].strip() for entry in entries):
+            return 'incomplete', None, raw, None
+        non_placeholder = [entry for entry in entries if not is_placeholder_material_name(entry['name'])]
+        if non_placeholder and len(non_placeholder) != len(entries):
+            return 'incomplete', None, raw, None
+        direct = [row for row in entries if row['scope'] in {'definition', 'occurrence'}]
+        if not non_placeholder:
+            desc_results = []
+            for entry in entries:
+                parsed = _extract_description_material(entry['description'], placeholder_name=True, market=market)
+                if parsed is not None:
+                    raw.update(parsed[2])
+                    desc_results.append((entry in direct, parsed))
+            if not desc_results:
+                return 'fallback', None, set(), None
+            if any(item[1][0] == 'conflict' for item in desc_results):
+                return 'conflict', None, raw, None
+            norms = {item[1][4] for item in desc_results if item[1][4]}
+            statuses = {item[1][0] for item in desc_results}
+            if len(norms) > 1 or len(statuses) > 1:
+                return 'conflict', None, raw, None
+            if not any(is_direct for is_direct, _ in desc_results):
+                return 'incomplete', None, raw, None
+            first = next(parsed for is_direct, parsed in desc_results if is_direct)
+            return first[0], first[1], raw, first[4]
+        scoped = [row for row in entries if row['scope'] != 'inherited'] if value['status'] == 'candidate' else direct
+        entry_results = []
+        for entry in entries:
+            kind, profile, family, key, desc_literals = _classify_entry_material(entry, market=market)
+            raw.update(desc_literals)
+            entry_results.append((entry in scoped, kind, profile, family, key))
+        if any(kind == 'conflict' for _, kind, _, _, _ in entry_results):
+            return 'conflict', None, raw, None
+        supported_rows = [row for row in entry_results if row[1] == 'supported']
+        supported_keys = {row[4] for row in supported_rows}
+        unsupported_rows = [row for row in entry_results if row[1] == 'unsupported']
+        unsupported_keys = {row[4] for row in unsupported_rows if row[4]}
+        families = {row[3] for row in entry_results if row[3] is not None}
+        if (len(supported_keys) > 1 or len(unsupported_keys) > 1
+                or (supported_keys and unsupported_keys) or not _compatible_family(families)
+                or (unsupported_keys and any(row[1] in {'fallback', 'generic_family'} for row in entry_results))):
+            return 'conflict', None, raw, None
+        scoped_results = [row for row in entry_results if row[0]]
+        if not scoped_results:
+            return 'incomplete', None, raw, None
+        if len(supported_keys) == 1:
+            if not any(row[1] == 'supported' for row in scoped_results):
+                return 'incomplete', None, raw, None
+            if any(row[1] == 'fallback' and row[3] is None for row in entry_results):
+                return 'incomplete', None, raw, None
+            _, _, profile, _, grade_key = supported_rows[0]
+            return 'supported', profile, raw, grade_key
+        if len(unsupported_keys) == 1:
+            if not any(row[1] == 'unsupported' for row in scoped_results):
+                return 'incomplete', None, raw, None
+            return 'unsupported', None, raw, next(iter(unsupported_keys))
+        if any(row[1] == 'generic_family' for row in entry_results):
+            if not any(row[1] == 'generic_family' for row in scoped_results):
+                return 'incomplete', None, raw, None
+            concrete_family = next(fam for fam in families if fam != 'broad_steel')
+            return 'unsupported', None, raw, concrete_family.upper()
+        return 'fallback', None, raw, None
+    status = value.get('status')
+    warnings = value.get('warnings')
+    if warnings and status != 'candidate':
+        return 'incomplete', None, raw, None
+    if status in {None, 'not_found', 'unresolved'}:
+        if original is None or (isinstance(original, str) and (not original.strip() or is_placeholder_material_name(original))):
+            return 'fallback', None, set(), None
+        return 'incomplete', None, raw, None
+    if status == 'conflict':
+        return 'conflict', None, raw, None
+    if status != 'candidate' or not isinstance(original, str) or not original.strip():
+        return 'incomplete', None, raw, None
+    if is_placeholder_material_name(original):
+        return 'fallback', None, set(), None
+    text_status, text_profile, text_norm = _classify_material_text(original, market=market)
+    return text_status, text_profile, raw, text_norm
+
+
+def _material_resolution(solids, fallback, *, market=False):
+    raw_items, statuses, profiles, grade_keys, unsupported_norms = set(), [], [], set(), set()
+    for solid in solids:
+        status, profile, solid_raw, norm = _classify_solid_material(solid.get('material'), market=market)
+        raw_items.update(solid_raw)
+        statuses.append(status)
+        if status == 'supported' and profile is not None:
+            profiles.append(profile)
+            if norm:
+                grade_keys.add(norm)
+        elif status == 'unsupported' and norm:
+            unsupported_norms.add(norm)
+    raw_text = ' / '.join(sorted(raw_items))[:1000] or None
+    if not statuses or all(item == 'fallback' for item in statuses):
+        basis = ('材料未完整确认；本次按所选 ' + PROFILES[fallback]['name'] + ' 估重，采用价为本单明确价格假设。'
+                 if market else '材料未完整确认；本次按所选 ' + PROFILES[fallback]['name'] + ' 估重及演示计价。')
+        return raw_text, fallback, basis, 'fallback'
+    if all(item == 'supported' for item in statuses) and len(set(profiles)) == 1 and len(grade_keys) <= 1:
+        recognized = profiles[0]
+        basis = ('CAD 材料牌号原文 ' + raw_text + '；密度按材料基准估算，材料价格来源另行记录。'
+                 if market else 'CAD 材料牌号原文 ' + raw_text + '；密度和价格仍采用本次演示表。')
+        return raw_text, recognized, basis, 'supported'
+    if ('conflict' in statuses or len(set(profiles)) > 1 or len(grade_keys) > 1
+            or ('supported' in statuses and 'unsupported' in statuses)
+            or len(unsupported_norms) > 1):
+        detail = '（' + raw_text + '）' if raw_text else ''
+        return raw_text, None, 'CAD 原生材料赋材存在冲突' + detail + '；待工程核对采用，未套用默认材料。', 'conflict'
+    if 'unsupported' in statuses:
+        return (raw_text, None,
+                'CAD 材料原文 ' + (raw_text or '未识别材质') + ' 当前未配置估价密度与价格；待工程采用或配置，未套用默认材料。',
+                'unsupported')
+    detail = '（' + raw_text + '）' if raw_text else ''
+    return raw_text, None, 'CAD 原生材料赋材不完整' + detail + '；待工程核对采用，未套用默认材料。', 'incomplete'
+
+
 def _material(solids, fallback, *, market=False):
-    values = [solid.get('material', {}) for solid in solids]
-    raw, recognized_values = set(), []
-    for value in values:
-        if not isinstance(value, dict):
-            recognized_values.append(None)
-            continue
-        original = value.get('value')
-        if (value.get('status') == 'candidate' and isinstance(original, str)
-                and original.strip() and not is_placeholder_material_name(original)):
-            raw.add(original)
-        if 'entries' in value:
-            candidate = material_grade_candidate(value)
-            grade = candidate['value'] if candidate['status'] == 'candidate' else None
-            if grade:
-                raw.add(grade)
-            recognized_values.append(_grade(grade, market=market))
-        else:
-            # Historical scalar-only candidates have no assignment entries.
-            # Never use this compatibility path to bypass a failed full record.
-            recognized_values.append(_grade(original, market=market)
-                if value.get('status') == 'candidate' and not is_placeholder_material_name(original) else None)
-    raw = sorted(raw)
-    recognized = (recognized_values[0] if recognized_values and all(recognized_values)
-                  and len(set(recognized_values)) == 1 else None)
-    profile = recognized or fallback
-    basis = ('CAD 材料牌号原文 ' + ' / '.join(raw)[:1000] + '；密度和价格仍采用本次演示表。' if recognized else
-             '材料未完整确认；本次按所选 ' + PROFILES[profile]['name'] + ' 估重及演示计价。')
-    if market:
-        basis = ('CAD 材料牌号原文 ' + ' / '.join(raw)[:1000] + '；密度按材料基准估算，材料价格来源另行记录。' if recognized else
-                 '材料未完整确认；本次按所选 ' + PROFILES[profile]['name'] + ' 估重，采用价为本单明确价格假设。')
-    return (' / '.join(raw)[:1000] or None, profile, basis, bool(recognized))
+    raw, profile, basis, status = _material_resolution(solids, fallback, market=market)
+    return raw, profile, basis, status == 'supported'
 
 
 def _groups(solids):
@@ -251,20 +744,24 @@ def calculate_batch(documents, settings):
                 line = _base_line(document, len(lines) + 1)
                 name = str(bodies[0].get('name') or document.get('name') or '未命名部件')[:500]
                 name = re.sub(r' / solid [0-9]+$', '', name)
-                bought = bool(re.search(r'(?:^|[ _-])(?:M[0-9]+(?:[X×.\-]|$)|CLS(?:[ _-]|$)|DIN[ _-]?[0-9]|ISO[ _-]?[0-9]|GB/T)', name.upper())) or any(
-                    term in name for term in ('螺钉', '螺栓', '螺母', '垫圈', '铆螺母'))
+                bought = _is_standard_hardware_name(name)
                 count, volume, notes = _quantity_and_volume(bodies)
-                raw, profile_key, material_basis, known_grade = _material(bodies, settings['material_profile'], market=market)
-                profile = PROFILES[profile_key]
-                price_snapshot = resolve_material_price(profile_key, raw, settings) if market and not bought else None
-                material_rate = price_snapshot['normalized_net_rate'] if price_snapshot is not None else profile['rate']
+                raw, profile_key, material_basis, material_status = _material_resolution(
+                    bodies, settings['material_profile'], market=market)
+                known_grade = material_status == 'supported'
+                profile = PROFILES.get(profile_key) if profile_key is not None else None
+                price_snapshot = (resolve_material_price(profile_key, raw, settings)
+                                  if market and not bought and profile is not None else None)
+                material_rate = (price_snapshot['normalized_net_rate'] if price_snapshot is not None
+                                 else profile['rate'] if profile is not None else None)
                 closed_valid = all(isinstance(body.get('topology'), dict)
                                    and body['topology'].get('valid') is True
                                    and body['topology'].get('closed') is True for body in bodies)
                 line.update(part_name=name, mode='buy' if bought else 'make', quantity_per_set=count,
                             quantity_total=count * settings['order_sets'] if count is not None else None,
                             material_raw=raw, material_assumption=material_basis,
-                            density_kg_m3=profile['density'], volume_mm3=_weight(volume), notes=notes,
+                            density_kg_m3=profile['density'] if profile is not None else None,
+                            volume_mm3=_weight(volume), notes=notes,
                             native_definition=definition if not definition.startswith('@unresolved-') else None,
                             native_solid_count=len(bodies), material_profile=profile_key,
                             material_rate=material_rate if not bought else None)
@@ -278,7 +775,10 @@ def calculate_batch(documents, settings):
                         material_price_quote_date=price_snapshot['quote_date'],
                         material_price_reference_id=price_snapshot['reference']['id'] if price_snapshot['reference'] else None)
                     line['notes'].extend(price_snapshot['notes'])
-                if volume is not None:
+                if profile is None:
+                    line['weight_basis'] = material_basis
+                    line['notes'].append(material_basis)
+                elif volume is not None:
                     net = Decimal(_weight(volume * Decimal(profile['density']) / Decimal('1000000000')))
                     line.update(estimated_net_weight_kg=_weight(net),
                                 estimated_set_net_weight_kg=_weight(net * count),
