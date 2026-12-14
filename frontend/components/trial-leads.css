@@ -5,3 +5,23 @@
 @media(prefers-reduced-motion:reduce){.ftl-spin{animation:none}.ftl-list>button{transition:none}}
 .ftl-reload-detail{margin-top:12px;font-size:12px}.ftl-audit{border-top:1px solid #edf0f6;margin-top:23px;padding-top:16px}.ftl-audit summary{display:flex;align-items:center;gap:8px;font-size:12px;color:#8b99ad;cursor:pointer}.ftl-audit summary span{font-size:10px;color:#a6b1c1}.ftl-audit ol{list-style:none;margin:13px 0 0;padding:0}.ftl-audit li{padding:10px 0;border-bottom:1px solid #f0f3f8}.ftl-audit li>div{display:flex;align-items:center;justify-content:space-between;gap:12px}.ftl-audit strong{font-size:11px;color:#778ba5;font-weight:400}.ftl-audit time{font-size:10px;color:#a9b3c2}.ftl-audit p{font-size:11px;line-height:1.8;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:6px;color:#8a98ac}
 .ftl-row-trial{display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-top:8px;line-height:1.7}.ftl-row-trial>span,.ftl-trial-stage{font-size:10px;border-radius:4px;background:#eaf2fb;color:#6687ac;padding:2px 6px;white-space:nowrap}.ftl-row-trial>small{font-size:10px;color:#8a99af;overflow-wrap:anywhere}.ftl-no-trial{font-size:10px;color:#a6b1c1}.ftl-trials article>div:first-child{align-items:flex-start;flex-wrap:wrap}.ftl-trials article strong{overflow-wrap:anywhere;min-width:0;flex:1}.ftl-trial-id{display:block;overflow-wrap:anywhere;font-size:9px!important;line-height:1.8;margin-top:4px}.ftl-trials>.ftl-muted{font-size:10px}.ftl-trials article>.ftl-trial-stage{color:#6687ac}
+.ftl-filters{flex-wrap:wrap}.ftl-filter-selects{display:flex;align-items:center;gap:10px;flex-wrap:wrap;min-width:0}
+.ftl-access-pill{display:inline-flex;align-items:center;gap:4px;font-size:10px;font-weight:600;padding:2px 7px;border-radius:999px;background:#eef2f7;color:#687b92;white-space:nowrap}
+.ftl-access-pill.pending{background:#fff6e5;color:#9a6720}.ftl-access-pill.approved{background:#e7f7ef;color:#24775b}.ftl-access-pill.reserved{background:#eaf4fc;color:#296c92}.ftl-access-pill.bound{background:#eef1fb;color:#5155a6}.ftl-access-pill.rejected,.ftl-access-pill.revoked{background:#fceee9;color:#a04d3f}
+.ftl-access-box{margin-top:22px;padding:16px;border:1px solid #dfe7f2;border-radius:10px;background:#f9fbff}
+.ftl-access-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+.ftl-access-head h3{margin-bottom:0}
+.ftl-access-sub{font-size:11px;color:#7f8fa5;line-height:1.75;margin-bottom:12px}
+.ftl-access-card{border:1px solid #e4ebf5;background:#fff;border-radius:8px;padding:13px;margin-top:10px}
+.ftl-access-card-top{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.ftl-access-card-top strong{font-size:12px;font-weight:600;color:#243a56;overflow-wrap:anywhere}
+.ftl-access-card p{font-size:12px;color:#5f728c;margin-top:7px;line-height:1.75;white-space:pre-wrap;overflow-wrap:anywhere}
+.ftl-access-meta{display:block;font-size:10px;color:#8e9cb1;margin-top:6px;line-height:1.7;overflow-wrap:anywhere}
+.ftl-access-controls{margin-top:12px;padding-top:12px;border-top:1px solid #edf1f7}
+.ftl-access-controls label{display:block;font-size:11px;color:#7b899f}
+.ftl-access-controls input{display:block;width:100%;min-height:40px;margin-top:5px;padding:8px 11px;border:1px solid #dce4ef;border-radius:7px;background:#fff;color:#2f435d;font-size:13px}
+.ftl-access-buttons{display:flex;align-items:center;gap:9px;flex-wrap:wrap;margin-top:11px}
+.ftl-danger{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:40px;padding:8px 13px;border:1px solid #efd2cc;border-radius:8px;background:#fff6f4;color:#a0483a;font-size:13px;white-space:nowrap}
+@media(max-width:740px){.ftl-filter-selects{width:100%}.ftl-filter-selects select{flex:1 1 135px;max-width:none}.ftl-access-buttons>button{flex:1 1 auto}.ftl-danger{min-height:44px}}
+.ftl-trial-usage{display:grid;grid-template-columns:auto 1fr;gap:2px 8px;font-size:11px;color:var(--ftl-muted,#888);margin:6px 0 0}
+.ftl-trial-usage dt{font-weight:500}.ftl-trial-usage dd{margin:0}

@@ -24,6 +24,7 @@ LEAD = re.compile(r'LEAD-[a-f0-9]{32}\Z')
 EVENT = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}\Z')
 BATCH = re.compile(r'BATCH-[a-f0-9]{32}\Z')
 RUN = re.compile(r'RUN-[a-f0-9]{32}\Z')
+CUSTOMER_EVENT = re.compile(r'customer-[a-f0-9]{64}\Z')
 MANUFACTURING_TYPES = {'sheet_metal', 'machining', 'other'}
 STATUSES = {'new', 'contacted', 'trialing', 'proposal', 'won', 'do_not_contact'}
 NOTICE_VERSION = 'trial-sales-contact-v1'
@@ -104,7 +105,8 @@ def _redact_contact(value, contact, masked):
         return [_redact_contact(item, contact, masked) for item in value]
     if isinstance(value, dict):
         protected = {'id', 'status', 'follow_up_status', 'verification_status', 'interest', 'action',
-                     'from_status', 'contact_method', 'manufacturing_type', 'notice_version'}
+                     'from_status', 'contact_method', 'manufacturing_type', 'notice_version',
+                     'claim_status', 'access_status', 'upload_signature', 'source_sha256'}
         return {key: item if key in protected or key.endswith('_id') else _redact_contact(item, contact, masked)
                 for key, item in value.items()}
     return value
@@ -185,8 +187,15 @@ class TrialLeadStore:
                     notice_version TEXT NOT NULL, created_at TEXT NOT NULL
                 );
             ''')
+            from trial_access import TrialAccessStore, ensure_schema
+            ensure_schema(db)
             pages = MAX_DATABASE_BYTES // db.execute('PRAGMA page_size').fetchone()[0]
             db.execute('PRAGMA max_page_count=' + str(pages))
+        self._access_schema_ready = True
+        self.access = TrialAccessStore(self)
+        # Optional callable(owner: str, batch_id: str, run_id: str) -> dict|None.
+        # Set by the server after construction; never called on customer paths.
+        self.usage_provider = None
 
     @contextmanager
     def _db(self, *, write=False):
@@ -420,9 +429,28 @@ class TrialLeadStore:
                   'contact_value': lead['contact_value'] if reveal else masked,
                   'contact_masked': masked, 'contact_revealed': reveal,
                   'application_count': len(applications), 'latest_application': applications[0] if applications else None,
-                  'trial_count': len(trials), 'latest_trial': trials[0] if trials else None}
+                  'trial_count': len(trials), 'latest_trial': trials[0] if trials else None,
+                  'trial_access': self.access.staff_summary(db, lead)}
         if detail:
+            # Augment trials with usage data when usage_provider is configured.
+            # Failures degrade gracefully; never raised to the caller.
+            if self.usage_provider is not None:
+                augmented = []
+                for t in trials:
+                    entry = dict(t)
+                    batch_id = t.get('batch_id')
+                    run_id = t.get('run_id')
+                    if batch_id and run_id:
+                        try:
+                            usage = self.usage_provider(lead['owner'], batch_id, run_id)
+                            if usage is not None:
+                                entry['usage'] = usage
+                        except Exception:
+                            pass
+                    augmented.append(entry)
+                trials = augmented
             result.update(note=lead['note'], applications=applications, trials=trials,
+                access_requests=self.access.staff_requests(db, lead),
                 audit=[{'id': row['id'], 'actor': row['actor'], 'action': row['action'],
                         'details': json.loads(row['details']), 'created_at': row['created_at']}
                        for row in db.execute('SELECT * FROM audit WHERE lead_id=? ORDER BY id DESC LIMIT 200', (lead['id'],))],
@@ -433,16 +461,29 @@ class TrialLeadStore:
                                                        (lead['id'],))])
         return result if reveal else _redact_contact(result, lead['contact_value'], masked)
 
-    def staff_list(self, *, limit=50, offset=0, status=None, contactable_only=False):
+    def staff_list(self, *, limit=50, offset=0, status=None, contactable_only=False, access_status=None):
+        from trial_access import FILTER_STATUSES
         _require(type(limit) is int and 1 <= limit <= 100 and type(offset) is int and 0 <= offset <= MAX_LEADS,
                  '分页参数无效。')
         _require(status is None or isinstance(status, str) and status in STATUSES, '跟进状态无效。')
         _require(type(contactable_only) is bool, '联系筛选无效。')
+        _require(access_status is None or isinstance(access_status, str) and access_status in FILTER_STATUSES,
+                 '试用资格筛选无效。')
         clauses, arguments = [], []
         if status is not None:
             clauses.append('status=?'); arguments.append(status)
         if contactable_only:
             clauses.append("contact_consent=1 AND status<>'do_not_contact'")
+        if access_status is not None:
+            clauses.append('''COALESCE(
+                (SELECT ar.status FROM access_requests ar
+                 WHERE ar.lead_id=leads.id AND ar.status IN ('pending','approved','reserved')
+                 ORDER BY ar.created_at DESC,ar.rowid DESC LIMIT 1),
+                (SELECT ar.status FROM access_requests ar
+                 WHERE ar.lead_id=leads.id
+                 ORDER BY ar.created_at DESC,ar.rowid DESC LIMIT 1),
+                'none')=?''')
+            arguments.append(access_status)
         where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
         with self._db() as db:
             total = db.execute('SELECT COUNT(*) FROM leads' + where, arguments).fetchone()[0]

@@ -271,6 +271,37 @@ class TrialLeadStoreTests(unittest.TestCase):
         self.assertEqual(self.store.profile(A)['revision'], 1)
         self.assertTrue(detail['can_contact'])
 
+    def test_access_qualification_summary_filter_redaction_and_marketing_independence(self):
+        self.save(A, contact_consent=False)
+        self.apply(A, contact_consent=False)
+        lead_a = self.store.staff_list()['leads'][0]
+        self.assertEqual(lead_a['trial_access']['status'], 'none')
+        self.assertFalse(lead_a['trial_access']['can_upload'])
+        self.assertEqual(self.store.staff_list(access_status='none')['total'], 1)
+        self.assertEqual(self.store.staff_list(access_status='approved')['total'], 0)
+
+        applied = self.store.access.apply(A, {
+            'event_id': 'acc-req-1',
+            'expected_revision': 0,
+            'case_name': '13800000000-bracket.step',
+            'note': '请勿营销拨打 13800000000',
+        })
+        self.assertEqual(self.store.staff_list(access_status='pending')['total'], 1)
+        approved = self.store.access.staff_decide(lead_a['id'], 'approve', {
+            'event_id': 'acc-ok-1',
+            'access_id': applied['request']['id'],
+            'expected_revision': applied['request']['revision'],
+            'note': '批准备注含 13800000000',
+        }, actor='synthetic-reviewer')
+        self.assertEqual(approved['request']['status'], 'approved')
+        self.assertFalse(approved['lead']['can_contact'])
+        self.assertEqual(approved['lead']['verification_status'], 'unverified')
+        self.assertNotIn('13800000000', json.dumps(approved['lead']))
+        self.assertNotIn('13800000000', json.dumps(self.store.staff_list(access_status='approved')))
+        self.assertEqual(self.store.staff_list(access_status='approved')['total'], 1)
+        with self.assertRaises(WorkbenchError):
+            self.store.staff_list(access_status='invalid')
+
 
 if __name__ == '__main__':
     unittest.main()

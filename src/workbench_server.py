@@ -308,6 +308,12 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
                 return self._json({'enabled': self.server.trial_flow_enabled,
                                    'verification_available': False, 'profile': store.profile(owner)})
             return self._json(store.save_profile(owner, self._json_body(MAX_TRIAL_FORM_JSON)))
+        if suffix == '/trial/access':
+            if not post:
+                return self._json(store.access.status(owner, enabled=self.server.trial_flow_enabled))
+            return self._json(store.access.apply(
+                owner, self._json_body(MAX_TRIAL_FORM_JSON), enabled=self.server.trial_flow_enabled
+            ), 201)
         if suffix == '/trial/applications':
             if not post:
                 return self._json({'applications': store.applications(owner)})
@@ -345,7 +351,7 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             actor = 'authenticated_staff'
         if suffix == '' and not post:
             query = parse_qs(url.query, keep_blank_values=True, strict_parsing=True)
-            require(set(query) <= {'limit', 'offset', 'status', 'contactable'}
+            require(set(query) <= {'limit', 'offset', 'status', 'contactable', 'access_status'}
                     and all(len(values) == 1 for values in query.values()), '线索筛选条件无效。')
             limit, offset = query.get('limit', ['50'])[0], query.get('offset', ['0'])[0]
             require(limit.isascii() and limit.isdigit() and 1 <= int(limit) <= 100
@@ -353,13 +359,21 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             contactable = query.get('contactable', ['0'])[0]
             require(contactable in {'0', '1'}, '联系意愿筛选无效。')
             return self._json(store.staff_list(limit=int(limit), offset=int(offset),
-                status=query.get('status', [None])[0], contactable_only=contactable == '1'))
-        if not suffix.startswith('/') or suffix.count('/') != 1 or url.query:
+                status=query.get('status', [None])[0], contactable_only=contactable == '1',
+                access_status=query.get('access_status', [None])[0]))
+        if not suffix.startswith('/') or url.query:
             raise FileNotFoundError()
-        lead_id = suffix[1:]
-        if post:
-            return self._json(store.staff_update(lead_id, self._json_body(MAX_TRIAL_FORM_JSON), actor=actor))
-        return self._json({'lead': store.staff_get(lead_id, actor=actor)})
+        parts = suffix[1:].split('/')
+        if len(parts) == 1 and parts[0]:
+            lead_id = parts[0]
+            if post:
+                return self._json(store.staff_update(lead_id, self._json_body(MAX_TRIAL_FORM_JSON), actor=actor))
+            return self._json({'lead': store.staff_get(lead_id, actor=actor)})
+        if post and len(parts) == 3 and parts[0] and parts[1] == 'access' and parts[2] in {'approve', 'reject', 'revoke'}:
+            return self._json(store.access.staff_decide(
+                parts[0], parts[2], self._json_body(MAX_TRIAL_FORM_JSON), actor=actor
+            ))
+        raise FileNotFoundError()
 
     def _customer_route(self, url, *, post=False):
         if '%' in url.path:
@@ -399,6 +413,8 @@ class WorkbenchHandler(BaseHTTPRequestHandler):
             if self.headers.get('Content-Type', '').split(';', 1)[0] != 'application/octet-stream':
                 raise WorkbenchError('每次只能上传一份 STEP/STP 原文件，不接收多文件表单或压缩包。', 'customer_step_only', 415)
             self._trial_profile_required(owner)
+            if self.server.trial_flow_enabled:
+                portal.precheck_upload(owner, self.headers.get('X-Event-Id'))
             order = portal.upload(owner, query['name'][0], self._body(MAX_CUSTOMER_STEP_BYTES), self.headers.get('X-Event-Id'))
             return self._json(self._trial_order(owner, order), 201)
         if url.query or not parts or parts[0] != 'orders':
@@ -853,10 +869,57 @@ def make_server(app, port=3092, *, trial_flow_enabled=False):
     server.case_quotes = ProtectedCaseQuoteService(app.meta / 'protected-case-quotes')
     customer_cad = CadDocumentStore(app.meta / 'customer-cad-documents')
     customer_manufacturing = CadManufacturingService(customer_cad)
-    server.customer_batches = CustomerBatchQuoteService(app.meta / 'customer-quotes', customer_cad, customer_manufacturing)
-    server.customer_upload = CustomerUploadService(app.meta / 'customer-upload-access', server.customer_batches)
+    # Inject the resource-limited runner for customer CAD only.
+    # Assigned after construction so the bound method captures the instance.
+    customer_manufacturing.native_runner = customer_manufacturing._extract_limited
     server.trial_flow_enabled = trial_flow_enabled
     server.trial_leads = TrialLeadStore(app.meta / 'trial-leads')
+    server.trial_access = server.trial_leads.access
+    server.customer_batches = CustomerBatchQuoteService(app.meta / 'customer-quotes', customer_cad, customer_manufacturing)
+
+    # Wire the usage store and native observer for customer CAD runs.
+    # The observer extracts the precise (document_id, cad_job_id) key from the
+    # output path and stores the WorkerResult in a bounded fresh-receipt map on
+    # the batch service.  The batch service's _native override retrieves the
+    # receipt using the exact key set in a thread-local during that _native call.
+    # This prevents cross-case contamination: cache hits / ready-state reuses
+    # never inherit RSS/elapsed from an unrelated run.
+    # Only customer_manufacturing is instrumented; operator/batch is unaffected.
+    from trial_usage import TrialUsageStore
+    _trial_usage = TrialUsageStore(app.meta / 'trial-usage')
+    server.customer_batches.trial_usage = _trial_usage
+    server.trial_leads.usage_provider = lambda owner, batch_id, run_id: \
+        TrialUsageStore.staff_projection(_trial_usage.get(batch_id, run_id, owner))
+
+    def _limited_observer(result, output):
+        # output is: <cad_root>/<document_id>/manufacturing/runs/<cad_job_id>
+        # Extract the precise key so the batch thread can pop the right receipt.
+        try:
+            from pathlib import Path as _Path
+            _p = _Path(output)
+            _cad_job_id = _p.name           # e.g. R<hex>
+            _document_id = _p.parent.parent.parent.name  # e.g. <doc uuid>
+            if _document_id and _cad_job_id:
+                server.customer_batches.put_fresh_receipt(_document_id, _cad_job_id, result)
+        except Exception:
+            pass  # Observer failures must never raise.
+
+    customer_manufacturing._limited_observer = _limited_observer
+
+    def _trial_completion_callback(owner, batch_id, binding):
+        """Record trial completion asynchronously; isolated from quotation outcome."""
+        try:
+            if server.trial_flow_enabled:
+                server.trial_leads.record_trial(owner, binding)
+        except Exception:
+            pass  # Never propagate; telemetry-only.
+
+    server.customer_batches.trial_completion_callback = _trial_completion_callback
+
+    server.customer_upload = CustomerUploadService(
+        app.meta / 'customer-upload-access', server.customer_batches,
+        trial_access=server.trial_access if trial_flow_enabled else None,
+    )
     from order_service import OrderService
     server.orders = OrderService(app)
     server.daemon_threads = True

@@ -1,5 +1,5 @@
 'use strict';
-// A real anonymous page/session smoke check. Upload and paid-work POSTs are blocked.
+// A real anonymous page/session smoke check. Upload, apply, approval and paid-work POSTs are blocked.
 if (process.platform !== 'linux') throw Error('Run on the remote build server only.');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
@@ -13,14 +13,18 @@ fs.mkdirSync(output, { recursive: true, mode: 0o700 });
 
 async function main() {
   const report = { passed: false, real_uploads: 0, paid_work_requests: 0, page_errors: [], response_statuses: {}, blocked_requests: [] };
-  const browser = await chromium.launch({ headless: true, chromiumSandbox: false,
-    args: ['--disable-dev-shm-usage', '--renderer-process-limit=1', '--no-first-run', '--no-proxy-server'] });
+  const browser = await chromium.launch({
+    headless: true, chromiumSandbox: false,
+    args: ['--disable-dev-shm-usage', '--renderer-process-limit=1', '--no-first-run', '--no-proxy-server'],
+  });
   try {
     const context = await browser.newContext({ viewport: { width: 1440, height: 1024 }, ignoreHTTPSErrors: true, serviceWorkers: 'block' });
     await context.route('**/*', async route => {
       const request = route.request(), url = new URL(request.url());
-      const allowed = url.origin === target.origin && (['GET', 'HEAD'].includes(request.method()) ||
-        request.method() === 'POST' && url.pathname === '/workbench/customer/api/session');
+      const allowed = url.origin === target.origin && (
+        ['GET', 'HEAD'].includes(request.method()) ||
+        (request.method() === 'POST' && url.pathname === '/workbench/customer/api/session')
+      );
       if (!allowed) { report.blocked_requests.push(url.origin + url.pathname); return route.abort(); }
       return route.continue();
     });
@@ -31,8 +35,15 @@ async function main() {
     page.on('pageerror', error => report.page_errors.push(error.message));
     page.on('response', response => {
       const url = new URL(response.url());
-      if (['/workbench/customer/api/session', '/workbench/customer/api/quota', '/workbench/customer/api/orders'].includes(url.pathname))
+      if ([
+        '/workbench/customer/api/session',
+        '/workbench/customer/api/quota',
+        '/workbench/customer/api/orders',
+        '/workbench/customer/api/trial/profile',
+        '/workbench/customer/api/trial/access',
+      ].includes(url.pathname)) {
         report.response_statuses[url.pathname] = response.status();
+      }
       if (url.pathname === '/workbench/customer/api/quota' && response.status() === 200) {
         void response.json().then(value => {
           if (value?.scope !== 'global' || value.limit !== 10 || !Number.isSafeInteger(value.remaining)
@@ -52,19 +63,33 @@ async function main() {
     for (const endpoint of ['session', 'quota', 'orders']) assert.equal(report.response_statuses['/workbench/customer/api/' + endpoint], 200);
     const remaining = quotaResult.remaining;
     assert(remaining >= 0 && remaining <= 10);
-    if (quotaResult.blocked || remaining === 0) await page.waitForFunction(() => document.querySelector('[data-testid="trial-page"]')?.getAttribute('data-upload-state') === 'unavailable');
-    assert.equal(await page.getByTestId('trial-file-input').isDisabled(), quotaResult.blocked || remaining === 0);
+    await page.waitForFunction(() => document.querySelector('[data-testid="trial-page"]')?.getAttribute('data-lead-flow') !== 'loading');
+    const leadFlow = await page.getByTestId('trial-page').getAttribute('data-lead-flow');
+    if (leadFlow === 'enabled') {
+      await page.getByTestId('trial-profile-form').waitFor();
+      await page.getByTestId('trial-access-gate').waitFor();
+      assert.equal(await page.getByTestId('trial-contact-consent').isChecked(), false);
+      assert((await page.getByTestId('trial-contact-profile').innerText()).includes('未验证'));
+      const inputCount = await page.getByTestId('trial-file-input').count();
+      if (inputCount > 0) assert.equal(await page.getByTestId('trial-file-input').isDisabled(), true);
+      else await page.getByTestId('trial-upload-locked').waitFor();
+      assert.equal(await page.getByTestId('trial-submit').isDisabled(), true);
+      report.lead_capture = {
+        enabled: true,
+        verification_status: 'unverified',
+        contact_opt_in_default: false,
+        unapproved_upload_gated: true,
+      };
+    } else {
+      if (quotaResult.blocked || remaining === 0) {
+        await page.waitForFunction(() => document.querySelector('[data-testid="trial-page"]')?.getAttribute('data-upload-state') === 'unavailable');
+      }
+      assert.equal(await page.getByTestId('trial-file-input').isDisabled(), quotaResult.blocked || remaining === 0);
+    }
     const cookie = (await context.cookies(target.origin + '/workbench/customer/api/orders')).find(value => value.name === 'HYL_CUSTOMER_SESSION');
     assert(cookie && cookie.httpOnly && cookie.secure && cookie.path === '/workbench/customer/');
     assert.equal(await page.getByTestId('trial-history-order').count(), 0);
     assert.equal(await page.locator('#trial-history, .fft-history, .fft-footer, .fft-quota').count(), 0);
-    await page.waitForFunction(() => document.querySelector('[data-testid="trial-page"]')?.getAttribute('data-lead-flow') !== 'loading');
-    if (await page.getByTestId('trial-page').getAttribute('data-lead-flow') === 'enabled') {
-      await page.getByTestId('trial-profile-form').waitFor();
-      assert.equal(await page.getByTestId('trial-contact-consent').isChecked(), false);
-      assert((await page.getByTestId('trial-contact-profile').innerText()).includes('未验证'));
-      report.lead_capture = { enabled: true, verification_status: 'unverified', contact_opt_in_default: false };
-    }
     const text = await page.locator('body').innerText();
     for (const phrase of ['我的询价', '本浏览器的提交记录', '刷新体验额度', '共享体验额度',
       'FabFlow · 从 CAD 到制造报价', '原生几何量测 · 工程候选待审核'])

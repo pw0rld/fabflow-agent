@@ -113,7 +113,13 @@ async function mockedContext(browser, viewport, options = {}) {
       let body, status = 200;
       if (suffix === '/session' && method === 'POST') body = { ready: true };
       else if (suffix === '/trial/profile' && method === 'GET')
-        body = { enabled: false, verification_available: false, profile: null };
+        body = { enabled: !!options.leadFlowEnabled, verification_available: false, profile: options.profile || null };
+      else if (suffix === '/trial/access' && method === 'GET')
+        body = options.accessState || {
+          enabled: !!options.leadFlowEnabled, verification_available: false, revision: 0, status: 'none',
+          profile_ready: !!options.profile, can_apply: !!options.profile, can_upload: false,
+          request_count: 0, bound_count: 0, verification_status: 'unverified', active_request: null, requests: [],
+        };
       else if (suffix === '/quota' && method === 'GET') {
         state.quotaReads += 1;
         if (!state.quotaReleased) await quotaGate;
@@ -216,7 +222,8 @@ async function open(context, { exhausted = false, quotaPending = false, waitUnti
 async function main() {
   const browser = await chromium.launch({ headless: true, chromiumSandbox: false,
     args: ['--disable-dev-shm-usage', '--renderer-process-limit=1', '--no-first-run', '--no-proxy-server',
-      '--use-gl=angle', '--use-angle=swiftshader', '--enable-unsafe-swiftshader'] });
+      // Isolated server-only acceptance: allow bundled SwiftShader libraries.
+      '--disable-gpu-sandbox', '--use-gl=angle', '--use-angle=swiftshader-webgl', '--enable-unsafe-swiftshader'] });
   try {
     const desktop = await mockedContext(browser, { width: 1440, height: 1024 });
     const page = await open(desktop.context);
@@ -465,6 +472,39 @@ async function main() {
     await partialPage.screenshot({ path: path.join(output, 'desktop-partial.png'), fullPage: true });
     await partial.context.close();
     report.checks.push('Legacy partial quotation with an unpriced line is labelled as a known subtotal, never as a complete order total.');
+
+    const gatedHistorical = await mockedContext(browser, { width: 1440, height: 1024 }, {
+      completed: true,
+      leadFlowEnabled: true,
+      profile: {
+        revision: 1, company: '历史已保存客户厂', contact_name: '', contact_method: 'phone',
+        contact_value: '13800000000', manufacturing_type: 'sheet_metal', contact_consent: false,
+        verification_status: 'unverified',
+      },
+      accessState: {
+        enabled: true, verification_available: false, revision: 2, status: 'revoked',
+        profile_ready: true, can_apply: true, can_upload: false, request_count: 1, bound_count: 0,
+        verification_status: 'unverified', active_request: null, requests: [],
+      },
+    });
+    await gatedHistorical.context.addInitScript(id => localStorage.setItem('fabflow-trial-last-order', id), BATCH);
+    const gatedPage = await gatedHistorical.context.newPage();
+    gatedPage.on('pageerror', error => report.page_errors.push(error.message));
+    await gatedPage.goto(target, { waitUntil: 'networkidle' });
+    await gatedPage.getByTestId('trial-model').waitFor();
+    await gatedPage.waitForFunction(() => document.querySelector('[data-testid="customer-original-assembly"]')?.getAttribute('data-state') === 'ready', null, { timeout: 45000 });
+    await gatedPage.getByTestId('trial-current-order').getByRole('button', { name: '报价草稿', exact: true }).click();
+    await gatedPage.getByTestId('trial-quote').waitFor();
+    assert((await gatedPage.getByTestId('trial-quote').innerText()).includes('¥1,234.50'));
+    await gatedPage.getByTestId('trial-new-case').click();
+    await gatedPage.getByTestId('trial-upload-locked').waitFor();
+    assert.equal(await gatedPage.getByTestId('trial-file-input').count(), 0);
+    assert.equal(gatedHistorical.state.uploadEvents.length, 0);
+    assert.equal(gatedHistorical.state.startEvents.length, 0);
+    await fits(gatedPage, 'Gated historical order view');
+    await gatedHistorical.context.close();
+    report.checks.push('With trial approval gate enabled and no active upload permit, saved 3D models and quotations remain fully viewable while new case uploads stay locked.');
+
     assert.deepEqual(report.page_errors, []);
     report.passed = true;
   } finally {

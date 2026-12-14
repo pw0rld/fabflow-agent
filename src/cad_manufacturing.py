@@ -325,6 +325,11 @@ class CadManufacturingService:
         self.native_python = native_python or os.environ.get('HYL_CAD_PYTHON') or sys.executable
         self.analyzer = analyzer
         self.native_runner = native_runner or self._extract
+        # Optional observer called after a limited run completes (success or not).
+        # Signature: observer(result: WorkerResult, output: Path) -> None.
+        # Must not raise; failures are silently ignored to protect the caller.
+        # Set only once at server startup; never per-request.
+        self._limited_observer = None
         # Keep only source-bound scalar lookup facts here, never display meshes.
         self._preview_indexes = OrderedDict()
         self._preview_index_lock = threading.Lock()
@@ -564,6 +569,116 @@ class CadManufacturingService:
                          json.dumps(receipt, ensure_ascii=False, allow_nan=False, indent=2) + '\n')
         except Exception:
             # Storage diagnostics must not replace the worker's original error.
+            pass
+
+    # ------------------------------------------------------------------
+    # Customer-facing restricted runner (Linux resource-limited).
+    # Injected via native_runner= in make_server for customer_manufacturing
+    # only.  The standard operator runner (_extract) is never changed.
+    # ------------------------------------------------------------------
+
+    def _extract_limited(self, source, output):
+        """Resource-limited runner for customer CAD jobs.
+
+        Uses cad_worker_limits.run_limited which:
+        - runs the child in a new session (start_new_session=True, safe in
+          multi-threaded servers — no preexec_fn, no RLIMIT_AS)
+        - polls /proc RSS; terminates the whole process group on
+          timeout / RSS excess / log overflow / proc unavailability
+        - returns real elapsed and observed peak RSS (sampled, not kernel hwm)
+
+        limit_reason values: 'timeout', 'rss', 'log', 'proc_unavailable',
+        'launch_failed', or None (normal exit).
+        """
+        from cad_worker_limits import run_limited
+        command = [self.native_python, str(ROOT / 'src/cad_geometry.py'),
+                   str(source), '--output', str(output)]
+        result = run_limited(command)
+
+        # Notify the optional observer with the raw WorkerResult.  This call
+        # happens before diagnostic write and before any raise, so the observer
+        # always receives the actual result regardless of limit_reason.
+        # Observer failures are silently swallowed — they must not change the
+        # outcome of the CAD run.
+        observer = getattr(self, '_limited_observer', None)
+        if observer is not None:
+            try:
+                observer(result, output)
+            except Exception:
+                pass
+
+        # Write extended diagnostic (superset of the standard receipt).
+        self._native_diagnostic_limited(output, result)
+
+        if result.limit_reason == 'launch_failed':
+            raise WorkbenchError('原生 CAD 引擎无法启动，请检查 HYL_CAD_PYTHON 配置及执行权限。')
+        if result.limit_reason == 'timeout':
+            raise WorkbenchError('原生 CAD 读取超时，未保存为成功结果。')
+        if result.limit_reason in ('rss', 'log', 'proc_unavailable'):
+            raise WorkbenchError('原生 CAD 读取因资源限制终止，未保存为成功结果。')
+        # Only accept returncode == 0 with no limit_reason as success.
+        # returncode None here (all limit_reason cases already raised above)
+        # means run_limited returned without a process exit code — treat as an
+        # unexpected incomplete run rather than passing None into _native_error,
+        # which would TypeError at the `returncode < 0` comparison.
+        if result.returncode is None:
+            raise WorkbenchError('原生 CAD 读取未能正常结束，请重试。')
+        if result.returncode != 0:
+            message = self._native_error(result.returncode,
+                                         result.stdout_tail, result.stderr_tail)
+            raise WorkbenchError(message)
+
+    @classmethod
+    def _native_diagnostic_limited(cls, output, result):
+        """Extended private receipt for the resource-limited runner.
+
+        Stores the same fields as _native_diagnostic plus:
+        - observed_peak_rss_bytes (int | null): sampled RSS maximum; null when
+          unobservable.  Explicitly NOT a kernel-measured high-water mark.
+        - limit_reason (str | null): the monitor's termination reason.
+        - rss_note: human-readable note clarifying sampling nature.
+
+        No model tokens, currency, or CPU charges are recorded here.
+        """
+        try:
+            folder = Path(output)
+            if folder.is_symlink() or not folder.is_dir():
+                return
+            timed_out = result.limit_reason == 'timeout'
+            launch_failed = result.limit_reason == 'launch_failed'
+            stdout_text = result.stdout_tail or ''
+            stderr_text = result.stderr_tail or ''
+            # Use actual total byte counts for truncated detection.  The tail
+            # strings are already capped at _TAIL_BYTES so len(tail) > limit
+            # would always be false without the original sizes.
+            stdout_total = result.stdout_total_bytes
+            stderr_total = result.stderr_total_bytes
+            receipt = {
+                'recorded_at': stamp(),
+                'returncode': result.returncode,
+                'timed_out': timed_out,
+                'launch_failed': launch_failed,
+                'elapsed_seconds': result.elapsed_seconds,
+                'stream_tail_limit_chars': NATIVE_DIAGNOSTIC_CHARS,
+                'stdout': stdout_text[-NATIVE_DIAGNOSTIC_CHARS:],
+                'stderr': stderr_text[-NATIVE_DIAGNOSTIC_CHARS:],
+                'truncated': {
+                    'stdout': (stdout_total is not None and
+                               stdout_total > NATIVE_DIAGNOSTIC_CHARS),
+                    'stderr': (stderr_total is not None and
+                               stderr_total > NATIVE_DIAGNOSTIC_CHARS),
+                },
+                # Resource-limit fields — null when not observable.
+                'limit_reason': result.limit_reason,
+                'observed_peak_rss_bytes': result.observed_peak_rss_bytes,
+                'rss_note': (
+                    'Sampled poll maximum; not a kernel-measured high-water mark.'
+                    if result.observed_peak_rss_bytes is not None else None
+                ),
+            }
+            atomic_write(folder / 'native-diagnostic.json',
+                         json.dumps(receipt, ensure_ascii=False, allow_nan=False, indent=2) + '\n')
+        except Exception:
             pass
 
     def _registered(self, output, geometry):

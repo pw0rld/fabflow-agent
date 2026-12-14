@@ -189,6 +189,82 @@ class TrialLeadsHTTPTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertEqual(result, order)
 
+    def test_unapproved_upload_stops_before_body_and_never_touches_quota(self):
+        cookie = self.session()
+        self.save(cookie, contact_consent=False)
+        # Old consultation/trial application does not auto-approve upload access.
+        self.assertEqual(self.request(API + '/trial/applications', cookie, {
+            'event_id': 'legacy-app',
+            'interest': 'factory_trial',
+            'note': 'legacy',
+            'contact_consent': False,
+        })[0], 201)
+
+        def assert_blocked_before_body(expected_code):
+            handler = WorkbenchHandler.__new__(WorkbenchHandler)
+            handler.server = self.server
+            handler.headers = {
+                'Cookie': cookie,
+                'Content-Type': 'application/octet-stream',
+                'X-Event-Id': 'upload-blocked',
+            }
+            handler._body = Mock(side_effect=AssertionError('Unapproved request consumed upload body'))
+            with self.assertRaises(WorkbenchError) as caught:
+                handler._customer_route(urlsplit(API + '/orders?name=synthetic.step'), post=True)
+            self.assertEqual((caught.exception.status, caught.exception.code), (403, expected_code))
+            handler._body.assert_not_called()
+
+        assert_blocked_before_body('trial_approval_required')
+
+        # Pending request still blocks before reading upload body; quota stays completely inactive.
+        status, applied, _ = self.request(API + '/trial/access', cookie, {
+            'event_id': 'access-apply-1',
+            'expected_revision': 0,
+            'case_name': 'synthetic.step',
+            'note': '不勾营销申请试用',
+        })
+        self.assertEqual(status, 201, applied)
+        self.assertEqual(applied['request']['status'], 'pending')
+        assert_blocked_before_body('trial_approval_required')
+
+        lead_id = self.request(TRIAL_STAFF_API)[1]['leads'][0]['id']
+        # Public namespace must not expose staff approval endpoints or accept client privilege fields.
+        for bad_route in (API + '/trial/access/approve', API + '/trial/approve'):
+            self.assertEqual(self.request(bad_route, cookie, {})[0], 404)
+        for bad_field in ({'approved': True}, {'verified': True}, {'owner': '0' * 64}, {'status': 'approved'}):
+            self.assertEqual(self.request(API + '/trial/access', cookie, {
+                'event_id': 'bad-client-field',
+                'expected_revision': applied['access']['revision'],
+                **bad_field,
+            })[0], 400)
+
+        # Staff approve works even with contact_consent=False, keeping unverified & can_contact=False;
+        # staff revoke blocks upload before body with trial_access_revoked; quota remains 0/inactive.
+        status, approved, _ = self.request(TRIAL_STAFF_API + '/' + lead_id + '/access/approve', payload={
+            'event_id': 'staff-approve-1',
+            'access_id': applied['request']['id'],
+            'expected_revision': applied['request']['revision'],
+            'note': '同意体验单案例',
+        })
+        self.assertEqual(status, 200, approved)
+        self.assertTrue(approved['lead']['trial_access']['can_upload'])
+        self.assertFalse(approved['lead']['can_contact'])
+        self.assertEqual(approved['lead']['verification_status'], 'unverified')
+        own_access = self.request(API + '/trial/access', cookie)[1]
+        self.assertEqual((own_access['status'], own_access['can_upload'], own_access['verification_status']),
+                         ('approved', True, 'unverified'))
+
+        status, revoked, _ = self.request(TRIAL_STAFF_API + '/' + lead_id + '/access/revoke', payload={
+            'event_id': 'staff-revoke-1',
+            'access_id': approved['request']['id'],
+            'expected_revision': approved['request']['revision'],
+            'note': '测试撤销',
+        })
+        self.assertEqual(status, 200, revoked)
+        assert_blocked_before_body('trial_access_revoked')
+        quota = self.request(API + '/quota', cookie)[1]
+        self.assertEqual((quota['limit'], quota['used'], quota['active']), (10, 0, False))
+
 
 if __name__ == '__main__':
     unittest.main()
