@@ -153,5 +153,151 @@ class ProcessEstimateTests(unittest.TestCase):
         self.assertEqual({item['kind'] for item in result['lines'][0]['manufacturing']['processes']},
                          {'laser_cut','laser_piercing','bending','laser_setup'})
 
+    def test_numbered_custom_part_enters_proxy_estimate_while_fastener_remains_buy(self):
+        made_body = estimate_body()
+        made_body['name'] = 'M8-支架'
+        made_result = self.quote(made_body)
+        self.assertEqual(made_result['lines'][0]['mode'], 'make')
+        self.assertTrue(made_result['lines'][0]['priced'])
+        self.assertEqual(made_result['totals']['total_price'], '56.50')
+        bought_body = estimate_body()
+        bought_body['name'] = 'M4x20'
+        bought_result = self.quote(bought_body)
+        bought_line = bought_result['lines'][0]
+        self.assertEqual(bought_line['mode'], 'buy')
+        self.assertFalse(bought_line['priced'])
+        self.assertIsNone(bought_line['purchase_cost'])
+        self.assertIsNone(bought_result['totals']['total_price'])
+        self.assertEqual(bought_line['manufacturing']['blockers'][0]['code'], 'purchase_price_required')
+        self.assertNotIn('estimate_version', bought_line['manufacturing'])
+
+    def test_unsupported_or_conflicting_material_with_inventory_keeps_process_subtotal_without_zero_fill(self):
+        conflicting = estimate_body()
+        conflicting['material'] = {'status': 'unresolved', 'value': None,
+            'entries': [
+                {'name': 'Q235', 'description': '', 'material_label': '0:1:2', 'assignment_label': '0:1:1', 'scope': 'definition'},
+                {'name': 'POM', 'description': '', 'material_label': '0:1:3', 'assignment_label': '0:1:4', 'scope': 'occurrence'},
+            ], 'reason': 'Conflicting CAD assignment', 'warnings': []}
+        for body in (estimate_body(grade='POM'), estimate_body(grade='H62'), conflicting):
+            with self.subTest(material=body['material']):
+                result = self.quote(copy.deepcopy(body))
+                row = result['lines'][0]
+                self.assertFalse(row['priced'])
+                self.assertIsNone(row['material_profile'])
+                self.assertIsNone(row['density_kg_m3'])
+                self.assertIsNone(row['material_rate'])
+                self.assertIsNone(row['estimated_net_weight_kg'])
+                self.assertIsNone(row['material_usage_kg'])
+                self.assertIsNone(row['material_cost'])
+                self.assertIsNone(row['total_price'])
+                self.assertIsNone(row['manufacturing']['material'].get('usage_kg'))
+                self.assertNotEqual(row['manufacturing']['material'].get('material_source'), 'native_cad')
+                self.assertIsNone(row['manufacturing']['known_cost_components']['material_cost'])
+                self.assertEqual(row['manufacturing']['known_cost_components']['process_cost'], '26.50')
+                self.assertEqual(row['manufacturing']['known_cost_components']['setup_cost'], '20.00')
+                self.assertEqual(row['manufacturing']['estimated_cost_subtotal'], '46.50')
+                self.assertEqual(row['manufacturing']['estimated_price_subtotal'], '55.80')
+                self.assertTrue(row['manufacturing']['blockers'])
+                self.assertIsNone(result['totals']['total_price'])
+                self.assertIsNone(result['weight_summary']['estimated_total_net_weight_kg'])
+                self.assertIsNone(result['weight_summary']['known_total_net_weight_kg'])
+                self.assertEqual(result['weight_summary']['missing_estimated_lines'], 1)
+        unfolded_pom = estimate_body(bends=None, grade='POM')
+        source = document([unfolded_pom])
+        routed = self.quote(unfolded_pom)
+        apply_process_costing(routed, [source], route_assumption='sheet_form_weld_demo')
+        self.assertFalse(routed['lines'][0]['priced'])
+        self.assertIsNone(routed['totals']['total_price'])
+        self.assertFalse(routed['manufacturing']['complete'])
+        self.assertFalse(routed['manufacturing']['estimate_scope_complete'])
+        self.assertTrue(routed['lines'][0]['manufacturing']['blockers'])
+
+    def test_stainless_filename_cannot_turn_explicit_pom_or_conflicting_cad_material_into_ss304(self):
+        entry_pom = estimate_body()
+        entry_pom['material'] = {'status': 'candidate', 'value': 'POM',
+            'entries': [{'name': 'POM', 'description': '', 'material_label': '0:1:2',
+                         'assignment_label': '0:1:1', 'scope': 'definition'}],
+            'reason': 'CAD assignment', 'warnings': []}
+        for candidate in (estimate_body(grade='POM'), entry_pom, estimate_body(grade='AL6061'), estimate_body(grade='SUS304H')):
+            with self.subTest(material=candidate['material']):
+                result = calculate_batch([document([copy.deepcopy(candidate)], name='不锈钢组件.stp')],
+                                         CustomerUploadService._settings(1))
+                row = result['lines'][0]
+                self.assertIsNotNone(row['material_raw'])
+                self.assertIsNone(row['material_profile'])
+                self.assertNotIn('material_estimation_label', row)
+                self.assertNotIn('material_price_snapshot', row)
+                self.assertIsNone(row['density_kg_m3'])
+                self.assertIsNone(row['material_rate'])
+                self.assertIsNone(row['estimated_net_weight_kg'])
+                self.assertFalse(row['priced'])
+                self.assertTrue(row['manufacturing']['blockers'])
+                self.assertIsNone(result['totals']['total_price'])
+
+    def test_estimate_adopts_complementary_description_and_equivalent_aliases_without_promoting_dimension_text(self):
+        dim_body = estimate_body(grade='Steel plate 304 x 200')
+        dim_row = self.quote(dim_body)['lines'][0]
+        self.assertEqual(dim_row['material_profile'], 'carbon_steel')
+        self.assertNotEqual(dim_row['confidence'], 'cad_material')
+        self.assertNotEqual(dim_row['manufacturing']['material'].get('material_source'), 'native_cad')
+        desc_al = estimate_body(grade=None)
+        desc_al['material'] = {'status': 'candidate', 'value': 'Aluminium',
+            'entries': [{'name': 'Aluminium', 'description': '5052', 'material_label': '0:1:2',
+                         'assignment_label': '0:1:1', 'scope': 'definition'}],
+            'reason': 'CAD assignment', 'warnings': []}
+        steel_desc_ss = estimate_body(grade=None)
+        steel_desc_ss['material'] = {'status': 'candidate', 'value': 'Steel',
+            'entries': [{'name': 'Steel', 'description': 'SUS304', 'material_label': '0:1:2',
+                         'assignment_label': '0:1:1', 'scope': 'definition'}],
+            'reason': 'CAD assignment', 'warnings': []}
+        hyphen_ss = estimate_body(grade=None)
+        hyphen_ss['material'] = {'status': 'candidate', 'value': 'Stainless-Steel 304',
+            'entries': [{'name': 'Stainless-Steel 304', 'description': '', 'material_label': '0:1:2',
+                         'assignment_label': '0:1:1', 'scope': 'definition'}],
+            'reason': 'CAD assignment', 'warnings': []}
+        alias_ss = estimate_body(grade=None)
+        alias_ss['material'] = {'status': 'unresolved', 'value': None,
+            'entries': [
+                {'name': 'SS304', 'description': '', 'material_label': '0:1:2', 'assignment_label': '0:1:1', 'scope': 'definition'},
+                {'name': 'SUS304', 'description': '', 'material_label': '0:1:3', 'assignment_label': '0:1:4', 'scope': 'occurrence'},
+            ], 'reason': 'Equivalent aliases', 'warnings': []}
+        al_result = self.quote(desc_al)
+        self.assertTrue(al_result['lines'][0]['priced'])
+        self.assertEqual(al_result['lines'][0]['material_profile'], 'al5052')
+        self.assertEqual(al_result['lines'][0]['manufacturing']['material']['material_source'], 'native_cad')
+        for ss_body in (steel_desc_ss, hyphen_ss, alias_ss):
+            with self.subTest(material=ss_body['material']):
+                ss_result = self.quote(copy.deepcopy(ss_body))
+                self.assertTrue(ss_result['lines'][0]['priced'])
+                self.assertEqual(ss_result['lines'][0]['material_profile'], 'ss304')
+                self.assertEqual(ss_result['lines'][0]['confidence'], 'cad_material')
+                self.assertEqual(ss_result['lines'][0]['manufacturing']['material']['material_source'], 'native_cad')
+        carbon_conflict = estimate_body(grade=None)
+        carbon_conflict['material'] = {'status': 'candidate', 'value': 'Carbon Steel',
+            'entries': [{'name': 'Carbon Steel', 'description': 'SUS304', 'material_label': '0:1:2',
+                         'assignment_label': '0:1:1', 'scope': 'definition'}],
+            'reason': 'CAD assignment', 'warnings': []}
+        blocked = calculate_batch([document([carbon_conflict], name='不锈钢组件.stp')], CustomerUploadService._settings(1))
+        self.assertFalse(blocked['lines'][0]['priced'])
+        self.assertIsNone(blocked['lines'][0]['material_profile'])
+        self.assertIsNone(blocked['totals']['total_price'])
+
+    def test_mixed_normal_and_unsupported_material_estimate_order_stays_incomplete(self):
+        first = estimate_body(grade='Q235')
+        second = estimate_body(grade='POM')
+        second.update(id='S0002', definition_id='other/solid-1', occurrence_path=['assembly', '2'])
+        second['quote_quantities'] = inventory(second, SHA)
+        result = calculate_batch([document([first, second])], settings(order_sets=10, costing_mode='process-v1'))
+        self.assertEqual((result['totals']['priced_lines'], result['totals']['unpriced_lines']), (1, 1))
+        self.assertTrue(result['lines'][0]['priced'])
+        self.assertFalse(result['lines'][1]['priced'])
+        self.assertIsNone(result['totals']['total_cost'])
+        self.assertIsNone(result['totals']['total_price'])
+        self.assertFalse(result['manufacturing']['complete'])
+        self.assertEqual(result['manufacturing']['estimated_cost_subtotal'], '93.55')
+        self.assertIsNone(result['weight_summary']['estimated_total_net_weight_kg'])
+        self.assertEqual(result['weight_summary']['known_total_net_weight_kg'], '0.0785')
+        self.assertEqual(result['weight_summary']['missing_estimated_lines'], 1)
+
 
 if __name__=='__main__':unittest.main()

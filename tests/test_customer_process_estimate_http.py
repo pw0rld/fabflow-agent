@@ -224,5 +224,111 @@ class ProcessEstimateHTTPTests(unittest.TestCase):
         self.assertEqual(status,201,value);self.assertTrue(value['already_applied'])
         self.assertEqual(service.get(self.batch)['result'],saved)
 
+    def _run_material_order(self, filename, second_grade, *, first_name='M8-支架', first_grade='Q235', tag='case-1'):
+        f = self.f
+        cookie = f.session()
+        step_bytes = b'ISO-10303-21;\nHEADER;/*' + tag.encode('ascii') + b'*/ENDSEC;DATA;ENDSEC;END-ISO-10303-21;'
+        captured = {}
+        original = f.server.customer_batches.processor
+
+        def custom_processor(row, content):
+            sha = fixture.hashlib.sha256(content).hexdigest()
+            native_id = 'CAD-' + sha[:32]
+            captured['sha'] = sha
+            captured['native_id'] = native_id
+            geometry = fixture.process_geometry(sha, mixed=True)
+            geometry['solids'][0]['name'] = first_name
+            geometry['solids'][0]['material'] = {
+                'status': 'candidate', 'value': first_grade,
+                'entries': [{'name': first_grade, 'description': '', 'material_label': '0:1:2',
+                             'assignment_label': '0:1:1', 'scope': 'definition'}],
+                'reason': 'Synthetic CAD assignment', 'warnings': []}
+            geometry['solids'][1]['material'] = {
+                'status': 'candidate', 'value': second_grade,
+                'entries': [{'name': second_grade, 'description': '', 'material_label': '0:1:3',
+                             'assignment_label': '0:1:4', 'scope': 'definition'}],
+                'reason': 'Synthetic CAD assignment', 'warnings': []}
+            f.cad.documents[native_id] = {'id': native_id, 'sha256': sha}
+            f.manufacturing.geometries[native_id] = geometry
+            for solid in geometry['solids']:
+                f.manufacturing.files[(native_id, solid['thumbnail'])] = fixture.PNG
+                if solid['laser_cut']['status'] == 'ready':
+                    f.manufacturing.files[(native_id, solid['laser_cut']['dxf_file'])] = fixture.DXF
+            return geometry, native_id
+
+        f.server.customer_batches.processor = custom_processor
+        try:
+            status, order = f.request(fixture.API + '/orders?name=' + fixture.quote(filename), step_bytes,
+                cookie=cookie, headers={'X-Event-Id': tag + '-upload', 'Content-Type': 'application/octet-stream'})
+            self.assertEqual(status, 201, order)
+            status, queued = f.request(fixture.API + '/orders/' + order['id'] + '/start',
+                {'event_id': tag + '-start', 'expected_revision': order['revision'], 'order_sets': 10}, cookie=cookie)
+            self.assertEqual(status, 202, queued)
+            until = fixture.time.monotonic() + 15
+            while fixture.time.monotonic() < until:
+                status, current = f.request(fixture.API + '/orders/' + order['id'], cookie=cookie)
+                self.assertEqual(status, 200, current)
+                if current['status'] not in {'queued', 'running'}:
+                    return cookie, current, captured
+                fixture.time.sleep(.05)
+            self.fail('Synthetic processing timed out.')
+        finally:
+            f.server.customer_batches.processor = original
+
+    def test_mixed_m_prefixed_part_and_pom_part_keep_http_material_readiness_and_total_price_gated(self):
+        f = self.f
+        cookie, order, captured = self._run_material_order('不锈钢组件.step', 'POM', tag='pom-stainless')
+        self.assertEqual(order['quote']['pricing_status'], 'partial')
+        self.assertIsNone(order['quote']['total_price'])
+        self.assertIsNotNone(order['quote']['estimated_subtotal'])
+        second = f.manufacturing.geometries[captured['native_id']]['solids'][1]
+        second['quote_quantities'] = inventory(second, captured['sha'], bends=None)
+        run_prefix = fixture.API + '/orders/' + order['id'] + '/runs/' + order['quote']['run_id']
+        status, plan = f.request(run_prefix + '/process-pricing', cookie=cookie)
+        self.assertEqual(status, 200, plan)
+        f.assert_no_costs(plan)
+        self.assertTrue(plan['can_estimate'])
+        self.assertEqual(plan['status'], 'partial')
+        self.assertIsNone(plan['total_price'])
+        self.assertIsNotNone(plan['estimated_subtotal'])
+        self.assertFalse(plan['material_estimate']['is_assumption'])
+        self.assertEqual(plan['lines'][0]['part_name'], 'M8-支架')
+        self.assertTrue(plan['lines'][0]['material_ready'])
+        self.assertEqual(plan['lines'][0]['blockers'], [])
+        self.assertFalse(plan['lines'][1]['material_ready'])
+        self.assertTrue(plan['lines'][1]['blockers'])
+        status, committed = f.request(run_prefix + '/process-pricing',
+            {**self.payload(plan, event='pom-route-commit'), 'route_assumption': 'sheet_form_weld_demo'}, cookie=cookie)
+        self.assertEqual(status, 201, committed)
+        f.assert_no_costs(committed)
+        self.assertEqual(committed['order']['quote']['pricing_status'], 'partial')
+        self.assertIsNone(committed['order']['quote']['total_price'])
+        self.assertIsNotNone(committed['order']['quote']['estimated_subtotal'])
+        new_prefix = fixture.API + '/orders/' + order['id'] + '/runs/' + committed['run_id']
+        status, manifest = f.request(new_prefix + '/manufacturing', cookie=cookie)
+        self.assertEqual(status, 200, manifest)
+        f.assert_no_costs(manifest)
+        self.assertEqual(manifest['parts'][0]['status'], 'estimated')
+        self.assertEqual(manifest['parts'][0]['blockers'], [])
+        self.assertEqual(manifest['parts'][1]['material']['text'], 'POM')
+        self.assertFalse(manifest['parts'][1]['material']['adopted'])
+        self.assertIsNone(manifest['parts'][1]['estimated_net_weight_kg'])
+        self.assertTrue(manifest['parts'][1]['blockers'])
+
+    def test_supported_grade_without_market_price_projects_material_not_ready_over_http(self):
+        f = self.f
+        cookie, order, captured = self._run_material_order('assembly.step', '5052', tag='al5052-unpriced')
+        second = f.manufacturing.geometries[captured['native_id']]['solids'][1]
+        second['quote_quantities'] = inventory(second, captured['sha'])
+        run_prefix = fixture.API + '/orders/' + order['id'] + '/runs/' + order['quote']['run_id']
+        status, plan = f.request(run_prefix + '/process-pricing', cookie=cookie)
+        self.assertEqual(status, 200, plan)
+        f.assert_no_costs(plan)
+        self.assertEqual(plan['status'], 'partial')
+        self.assertIsNone(plan['total_price'])
+        self.assertTrue(plan['lines'][0]['material_ready'])
+        self.assertFalse(plan['lines'][1]['material_ready'])
+        self.assertTrue(plan['lines'][1]['blockers'])
+
 
 if __name__=='__main__':unittest.main()

@@ -201,19 +201,39 @@ def _line(line, bodies, settings):
         costs['process_cost'] += sum((Decimal(item['amount_cny']) for item in out['processes'] if item['kind'] != 'laser_setup'), ZERO)
         costs['setup_cost'] += Decimal(out['processes'][-1]['amount_cny'])
         known = True
-        density, material_rate = number(line.get('density_kg_m3'), positive=True), number(line.get('material_rate'))
+        adopted_profile = line.get('material_profile')
+        density = number(line.get('density_kg_m3'), positive=True)
+        material_rate = number(line.get('material_rate'), positive=True)
         gross_volume = sum((values['blank_width_mm']*values['blank_height_mm']*values['thickness_mm'] for _, _, values in flats), ZERO)
-        usage = gross_volume*density/Decimal('1000000000') if density is not None else None
-        out['material'] = {'basis': '平面轮廓二维包络毛坯面积×板厚×采用密度；未排版、未计切缝或整板利用率',
-                           'blank_volume_mm3': scalar(gross_volume), 'usage_kg': scalar(usage),
-                           'material_source': 'native_cad' if line.get('confidence') == 'cad_material' else 'explicit_demo_assumption'}
-        if usage is None or material_rate is None:
+        usage = gross_volume*density/Decimal('1000000000') if adopted_profile is not None and density is not None else None
+        ready = usage is not None and material_rate is not None
+        out['material'] = {
+            'basis': (line.get('material_assumption') or '平面轮廓毛坯体积已整理；原生材料待工程采用或配置')
+                     if adopted_profile is None
+                     else '平面轮廓二维包络毛坯面积×板厚×采用密度；未排版、未计切缝或整板利用率',
+            'blank_volume_mm3': scalar(gross_volume),
+            'usage_kg': scalar(usage) if ready else None,
+            'material_source': ('pending_adoption' if adopted_profile is None
+                                else 'native_cad' if line.get('confidence') == 'cad_material'
+                                else 'explicit_demo_assumption'),
+        }
+        if adopted_profile is None:
+            _block(out, 'material_adoption_required',
+                   line.get('material_assumption') or '原生材料未配置或赋材待核对，需工程确认采用材料与价格后核价。')
+        elif not ready:
             _block(out, 'material_price_required', '毛坯规格已整理，材料采用密度或价格尚未落实。')
         else:
             line['material_usage_kg'] = scalar(usage)
             costs['material_cost'] = Decimal(money(usage*material_rate*quantity))
     else:
         _block(out, 'flat_pattern_required', '尚无可核价的平板或展开轮廓；需完成展开或指定制造工艺，不能按重量替代加工费。')
+        if line.get('material_profile') is None:
+            out['material'] = {
+                'basis': line.get('material_assumption') or '原生材料待工程采用或配置；未套用默认材料',
+                'blank_volume_mm3': None, 'usage_kg': None, 'material_source': 'pending_adoption',
+            }
+            _block(out, 'material_adoption_required',
+                   line.get('material_assumption') or '原生材料未配置或赋材待核对，需工程确认采用材料与价格后核价。')
     bend_candidates = []
     bend_statuses = []
     for body in representative:
@@ -324,7 +344,7 @@ def apply_process_costing(result, documents, *, route_assumption=None):
         result['limitations'] = [row for row in result['limitations'] if not row.startswith('平板毛坯按二维')]
         result['limitations'].append('折弯件报价代理并非精确展开或机床刀路；需按拟定工艺范围审核估算方案，不能据此制造放行。')
         weights = [line for line in result['lines'] if number(line.get('estimated_total_net_weight_kg')) is not None]
-        known_weight = sum((Decimal(line['estimated_total_net_weight_kg']) for line in weights), ZERO)
+        known_weight = sum((Decimal(line['estimated_total_net_weight_kg']) for line in weights), ZERO) if weights else None
         all_weights = bool(result['lines']) and len(weights) == len(result['lines'])
         result['weight_summary'] = {
             'estimated_set_net_weight_kg': scalar(sum((Decimal(line['estimated_set_net_weight_kg']) for line in weights), ZERO)) if all_weights else None,

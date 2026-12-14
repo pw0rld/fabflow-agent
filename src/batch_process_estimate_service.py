@@ -94,6 +94,14 @@ class BatchProcessEstimateService:
         has_receipt = False
         for line in prepared['lines']:
             manufacturing = line.get('manufacturing') or {}
+            material_info = manufacturing.get('material') or {}
+            blockers = [{'code': row['code'], 'message': row['message']} for row in manufacturing.get('blockers', [])]
+            material_blocked = any(row['code'] in {'material_price_required', 'material_adoption_required'}
+                                   for row in blockers)
+            material_ready = (bool(line.get('material_usage_kg'))
+                              and bool(material_info.get('usage_kg'))
+                              and line.get('material_profile') is not None
+                              and not material_blocked)
             receipt = manufacturing.get('quotation_quantities')
             projected = safe_quantities(receipt)
             has_receipt = has_receipt or projected is not None
@@ -103,9 +111,9 @@ class BatchProcessEstimateService:
                 'quantities': projected['quantities'] if projected else {},
                 'quantity_statuses': projected['quantity_statuses'] if projected else {},
                 'measurements': projected.get('measurements', {}) if projected else {},
-                'material_ready': bool((manufacturing.get('material') or {}).get('usage_kg')),
+                'material_ready': material_ready,
                 'basis': projected['basis'] if projected else ['没有已保存的报价工程量；不会把缺项按零计费。'],
-                'blockers': [{'code': row['code'], 'message': row['message']} for row in manufacturing.get('blockers', [])],
+                'blockers': blockers,
                 'manufacturing_release': False})
         already = manual or isinstance(result.get('process_estimate'), dict) and result['process_estimate'].get('geometry_digest') == digest(geometry)
         if (result.get('manufacturing') or {}).get('estimate_version') == VERSION:
@@ -123,8 +131,13 @@ class BatchProcessEstimateService:
                and current == result['run_id'] and not isinstance(result.get('cost_sheet'), dict)
                and (not already or bool(proposal_ids) and adopted_route != ROUTE_ID))
         assumed = any(line.get('material_estimation_label') == MATERIAL_LABEL for line in prepared['lines'])
-        complete = (bool(result['lines']) and all(line.get('priced') is True for line in result['lines'])
-                    and (result.get('totals') or {}).get('total_price') is not None) if manual else bool(summary.get('complete'))
+        all_materials_ready = bool(lines) and all(item['material_ready'] for item in lines)
+        complete = ((bool(result['lines']) and all(line.get('priced') is True for line in result['lines'])
+                     and (result.get('totals') or {}).get('total_price') is not None)
+                    if manual
+                    else (bool(summary.get('complete')) and all_materials_ready
+                          and all(line.get('priced') is True for line in prepared['lines'])
+                          and all(not item['blockers'] for item in lines)))
         subtotal = (result.get('totals') or {}).get('total_price') if manual else summary.get('estimated_price_subtotal')
         return {'plan_digest': signature, 'expected_revision': state['revision'],
                 'current_run_id': current, 'can_estimate': bool(can), 'already_applied': already,
